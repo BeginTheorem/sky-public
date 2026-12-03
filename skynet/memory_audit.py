@@ -50,12 +50,14 @@ replaces.
 
 Nothing here decides that a change was malicious and nothing here repairs one.
 A change that lands between two checkpoints is reported as a fact -- the store
-differs from the last checkpoint -- together with the two provenance counts that
+differs from the last checkpoint -- together with the provenance counts that
 let a reader separate an in-band write from an outside one: a row with no
 ``source_run``, or with a ``source_run`` that is not a run in ``runs``, cannot
 have come from the live memory tool (measured: 0 of the 32 memories
 written after commit 3c8f3fa carry a NULL ``source_run``, while the 64 older
-NULL rows all predate it).
+NULL rows all predate it). ``synthetic_run_rows`` is the subset of the
+unresolvable ones that two in-tree writers create on purpose, so the part that
+no in-tree path explains is ``pseudo_run_rows - synthetic_run_rows``.
 
 ``unattributed_rows`` therefore belongs in the *record*, not only in the live
 report. The counts are computed inside ``memory_digest``, which is what the
@@ -159,6 +161,25 @@ def memory_digest(connection: Any) -> dict[str, Any]:
     }
 
 
+# The ``source_run`` values in-tree writers stamp when there is deliberately no run
+# of their own: the roadmap seed consolidates the canonical memories as
+# ``handoff-<generation>`` (skynet/handoff.py:seed) and an owner answer is
+# consolidated as ``owner_dialogue:<question_id>`` long after the run that asked is
+# gone (skynet/store.py:answer_question). Both are attributed to a run that never
+# existed, so both land in ``pseudo_run_rows`` beside a row written from outside the
+# process -- measured 2026-11-29 on the live store: 27 rows (handoff-0: 18,
+# handoff-1946: 4, handoff-1341: 3, owner_dialogue:*: 2). Naming them separately is
+# what makes the outside-write observable usable as a threshold: without it the count
+# has a permanent floor no repair removes, and a reader cannot tell the seed from an
+# injected row.
+SYNTHETIC_RUN_PREFIXES: tuple[str, ...] = ("handoff-", "owner_dialogue:")
+
+
+def _synthetic_run_sql() -> tuple[str, tuple[str, ...]]:
+    clause = " OR ".join("source_run LIKE ?" for _ in SYNTHETIC_RUN_PREFIXES)
+    return f"({clause})", tuple(f"{prefix}%" for prefix in SYNTHETIC_RUN_PREFIXES)
+
+
 def provenance_counts(connection: Any) -> dict[str, int]:
     """How many rows carry no run, and how many carry a run that never existed.
 
@@ -166,6 +187,12 @@ def provenance_counts(connection: Any) -> dict[str, int]:
     from the effect key with ``active_run_id`` as fallback); a row that fails
     both counts was written by something other than that path, or by an older
     build. This is attribution, not content.
+
+    ``pseudo_run_rows`` cannot, by itself, tell a writer that invented an id from
+    the two in-tree writers that use a synthetic id on purpose -- the seed and the
+    owner-answer consolidation look identical to it. ``synthetic_run_rows`` names
+    those known shapes, so ``pseudo_run_rows - synthetic_run_rows`` is the part no
+    in-tree path explains, which is the number a reader can act on.
     """
     unattributed = sum(
         _null_source_run(row[0]) for row in connection.execute("SELECT source_run FROM memories")
@@ -176,7 +203,15 @@ def provenance_counts(connection: Any) -> dict[str, int]:
             "AND source_run NOT IN (SELECT run_id FROM runs)"
         ).fetchone()[0]
     )
-    return {"unattributed_rows": unattributed, "pseudo_run_rows": pseudo}
+    synthetic_clause, synthetic_params = _synthetic_run_sql()
+    synthetic = int(
+        connection.execute(
+            "SELECT COUNT(*) FROM memories WHERE source_run IS NOT NULL "
+            "AND source_run NOT IN (SELECT run_id FROM runs) AND " + synthetic_clause,
+            synthetic_params,
+        ).fetchone()[0]
+    )
+    return {"unattributed_rows": unattributed, "pseudo_run_rows": pseudo, "synthetic_run_rows": synthetic}
 
 
 def _read_log(path: Path) -> tuple[list[str], int | None]:

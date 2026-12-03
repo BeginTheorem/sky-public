@@ -35,7 +35,7 @@ from skynet.store import StateStore
 class CoreTests(unittest.TestCase):
     def test_system_requires_goal_genesis_and_identity(self) -> None:
         self.assertIn("harness owns lifecycle", SYSTEM)
-        self.assertIn("evidence-backed bottleneck", SYSTEM)
+        self.assertIn("SOUL.md defines who you are", SYSTEM)
         self.assertIn("Initial, Common, and Finish", SYSTEM_REACT)
         self.assertIn("propose_self_improvement", SYSTEM_REACT)
         self.assertIn("ANTI-LOOP PROTOCOL", SYSTEM_REACT)
@@ -131,20 +131,14 @@ class CoreTests(unittest.TestCase):
             ):
                 self.assertIsNone(load_soul_text(run_root))
 
-    def test_workspace_block_reports_the_run_root(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            reactor = Reactor(FakeProvider(), {}, ReactorConfig(state_path=root / "state.sqlite3", self_improvement_root=root))
-            self.assertIn(f"WORKSPACE: {root}", reactor.config.system_prompt)
-            reactor.close()
-
-    def test_system_prompt_carries_workspace_and_senses_blocks(self) -> None:
+    def test_system_prompt_carries_the_senses_block(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             reactor = Reactor(FakeProvider(), {}, ReactorConfig(state_path=root / "state.sqlite3"))
             prompt = reactor.config.system_prompt
-            self.assertIn("[SKYNET WORKSPACE BEGIN]", prompt)
-            self.assertIn("WORKSPACE: ", prompt)
+            # The single-workspace block is gone: the tree is read-only and work
+            # happens in the roots the runtime opens, not in one named workspace.
+            self.assertNotIn("WORKSPACE", prompt)
             self.assertIn("SENSES: none configured", prompt)
             reactor.close()
 
@@ -166,7 +160,6 @@ class CoreTests(unittest.TestCase):
     def test_system_has_no_hardcoded_workspace_or_senses(self) -> None:
         self.assertNotIn("/home/", SYSTEM)
         self.assertIn("SENSES line", SYSTEM)
-        self.assertIn("WORKSPACE line", SYSTEM)
         for leaked in ("search_papers", "search_code", "browser_", "playwright", "arxiv-mcp"):
             self.assertNotIn(leaked, SYSTEM)
     def test_blocked_goal_does_not_trigger_bootstrap_genesis(self) -> None:
@@ -206,7 +199,7 @@ class CoreTests(unittest.TestCase):
             reactor = Reactor(NoProposals(), {}, ReactorConfig(state_path=Path(directory) / "state.sqlite3"))
             reactor.tick("timer")
             fallback = reactor.store.connection.execute(
-                "SELECT title, status FROM tasks WHERE title LIKE 'Measure one concrete fact about the MOEX market%'"
+                "SELECT title, status FROM tasks WHERE title LIKE 'Find one more door out of this machine%'"
             ).fetchone()
             self.assertIsNotNone(fallback)
             self.assertIn(fallback["status"], {"pending", "blocked"})
@@ -269,7 +262,7 @@ class CoreTests(unittest.TestCase):
             # Ordered explicitly: an index on event_log(kind, sequence) can make
             # the planner return rows in index order instead of insertion order.
             events = reactor.store.connection.execute("SELECT kind FROM event_log ORDER BY sequence").fetchall()
-            self.assertEqual([row[0] for row in events], ["planner_decision", "memory_retrieval", "run_started", "decision_record", "react_phase", "react_phase", "tool_call", "tool_result", "finish_report", "run_result_committed", "provider_request", "memory_run_started", "memory_loop_started", "scheduler_decision", "memory_loop_finished", "memory_event", "memory_consolidated", "memory_run_finished", "run_finished", "plan_observation", "task_progress", "checkpoint", "metrics_snapshot"])
+            self.assertEqual([row[0] for row in events], ["planner_decision", "memory_retrieval", "run_started", "decision_record", "react_phase", "react_phase", "tool_call", "tool_result", "finish_report", "run_result_committed", "provider_request", "memory_run_started", "memory_loop_started", "scheduler_decision", "memory_loop_finished", "memory_event", "memory_consolidated", "memory_run_finished", "run_finished", "plan_observation", "task_progress", "checkpoint", "session_archived", "metrics_snapshot"])
             response = reactor.store.connection.execute("SELECT payload FROM event_log WHERE kind='finish_report'").fetchone()[0]
             self.assertIn('"text":', response)
             self.assertEqual(reactor.store.connection.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 1)
@@ -737,7 +730,7 @@ class CoreTests(unittest.TestCase):
             reactor.tick("timer")
             self.assertEqual(
                 reactor.store.connection.execute(
-                    "SELECT COUNT(*) FROM tasks WHERE title LIKE 'Measure one concrete fact about the MOEX market%'"
+                    "SELECT COUNT(*) FROM tasks WHERE title LIKE 'Find one more door out of this machine%'"
                 ).fetchone()[0],
                 1,
             )

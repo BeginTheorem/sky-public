@@ -55,7 +55,7 @@ class CoreTests(unittest.TestCase):
                 return subprocess.CompletedProcess(["systemctl", action], 0, "", "")
 
             with patch("skynet.cli._systemctl_action", side_effect=fake):
-                code = clean_start(str(state), "skynet.service", "skynet-telegram.service")
+                code = clean_start(str(state), "skynet.service", "skynet-telegram.service", "skynet-webui.service")
             self.assertEqual(code, 0)
             self.assertEqual([action for action, _ in actions], ["stop", "enable", "start"])
             self.assertFalse((state.parent / "runtime.jsonl").exists())
@@ -75,7 +75,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = self._clean_state(directory)
             with patch("skynet.cli._systemctl_action", return_value=subprocess.CompletedProcess(["systemctl"], 3, "", "stop failed")):
-                self.assertEqual(clean_start(str(state), "skynet.service", "skynet-telegram.service"), 3)
+                self.assertEqual(clean_start(str(state), "skynet.service", "skynet-telegram.service", "skynet-webui.service"), 3)
             self.assertFalse((state.parent / "archive").exists())
 
     def test_cli_reset_dispatcher_cancels_work_and_keeps_durable_state(self) -> None:
@@ -99,7 +99,7 @@ class CoreTests(unittest.TestCase):
         with patch("skynet.cli._systemctl_action", return_value=subprocess.CompletedProcess(["systemctl"], 0, "", "")) as action:
             with patch.object(sys, "argv", ["skynet", "--service", "skynet.service", "start"]):
                 self.assertEqual(main(), 0)
-            action.assert_called_once_with("start", ["skynet.service", "skynet-telegram.service"])
+            action.assert_called_once_with("start", ["skynet.service", "skynet-telegram.service", "skynet-webui.service"])
         with patch("skynet.cli._systemctl_action", return_value=subprocess.CompletedProcess(["systemctl"], 5, "", "boom")), \
              patch.object(sys, "argv", ["skynet", "--service", "skynet.service", "stop"]):
             self.assertEqual(main(), 5)
@@ -576,15 +576,15 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(reopened.connection.execute("SELECT status FROM tasks").fetchone()[0], "cancelled")
             reopened.close()
 
-    def test_cli_start_and_stop_include_the_telegram_unit(self) -> None:
+    def test_cli_start_and_stop_include_the_telegram_and_webui_units(self) -> None:
         with patch("skynet.cli._systemctl_action", return_value=subprocess.CompletedProcess(["systemctl"], 0, "", "")) as action:
             with patch.object(sys, "argv", ["skynet", "--service", "skynet.service", "--telegram-service", "skynet-telegram.service", "start"]):
                 self.assertEqual(main(), 0)
-            action.assert_called_once_with("start", ["skynet.service", "skynet-telegram.service"])
+            action.assert_called_once_with("start", ["skynet.service", "skynet-telegram.service", "skynet-webui.service"])
         with patch("skynet.cli._systemctl_action", return_value=subprocess.CompletedProcess(["systemctl"], 0, "", "")) as action:
             with patch.object(sys, "argv", ["skynet", "--service", "skynet.service", "--telegram-service", "skynet-telegram.service", "stop"]):
                 self.assertEqual(main(), 0)
-            action.assert_called_once_with("stop", ["skynet.service", "skynet-telegram.service"])
+            action.assert_called_once_with("stop", ["skynet.service", "skynet-telegram.service", "skynet-webui.service"])
 
     def test_cli_money_boost_writes_under_the_state_path_and_stays_hot(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -487,6 +487,89 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(store.backfill_missing_run_results(), 0)
             store.close()
 
+    def test_backfill_keeps_the_failure_column_empty_for_a_pass_row(self) -> None:
+        # `run_results.failure` is the provider-fault ledger, read with no kind
+        # filter; a consolidation pass is not a provider strike, so the backfill
+        # label must not land on it (the memory/plan invariant AGENTS.md states).
+        with tempfile.TemporaryDirectory() as directory:
+            store = StateStore(Path(directory) / "state.sqlite3")
+            store.connection.execute(
+                "INSERT INTO runs(run_id, attempt, status, started_at, budget, kind) "
+                "VALUES (?, 1, 'interrupted', '2026-01-01T00:00:00Z', '{}', 'memory')",
+                ("memory-x",),
+            )
+            store.connection.commit()
+            self.assertEqual(store.backfill_missing_run_results(), 1)
+            row = store.connection.execute(
+                "SELECT status, failure FROM run_results WHERE run_id=?", ("memory-x",)
+            ).fetchone()
+            self.assertEqual(row["status"], "interrupted")
+            self.assertEqual(row["failure"], "")
+            store.close()
+
+    def test_recovery_closes_an_orphan_running_pass_row(self) -> None:
+        # Only the episode lives in `state.active_run_id`, so a memory or plan row
+        # killed with the process used to stay `running` forever (measured on the
+        # live ledger: `07aa87ab`, kind=memory, 2026-10-29, read by hand a month
+        # later). Recovery must close it, with an empty failure column.
+        with tempfile.TemporaryDirectory() as directory:
+            from skynet.models import Budget, RunRecord
+            from skynet.time import utc_now
+
+            path = Path(directory) / "state.sqlite3"
+            store = StateStore(path)
+            with store.transaction():
+                store.create_run(RunRecord("episode-run", 1, RunStatus.RUNNING, utc_now(), Budget()))
+                store.create_run(RunRecord("memory-pass", 1, RunStatus.RUNNING, utc_now(), Budget(), kind="memory"))
+                state = store.state()
+                state.active_run_id = "episode-run"
+                store.set_state(state)
+            store.close()
+            reactor = Reactor(FakeProvider(), {}, ReactorConfig(state_path=path))
+            reactor.recover()
+            statuses = {
+                row["run_id"]: row["status"]
+                for row in reactor.store.connection.execute("SELECT run_id, status FROM runs").fetchall()
+            }
+            self.assertEqual(statuses["episode-run"], "interrupted")
+            self.assertEqual(statuses["memory-pass"], "interrupted")
+            result = reactor.store.connection.execute(
+                "SELECT status, failure FROM run_results WHERE run_id=?", ("memory-pass",)
+            ).fetchone()
+            self.assertEqual(result["status"], "interrupted")
+            self.assertEqual(result["failure"], "")
+            kinds = [
+                row[0]
+                for row in reactor.store.connection.execute(
+                    "SELECT kind FROM event_log WHERE run_id=?", ("memory-pass",)
+                ).fetchall()
+            ]
+            self.assertIn("run_interrupted", kinds)
+            reactor.close()
+
+    def test_housekeeping_closes_only_stale_orphan_pass_rows(self) -> None:
+        from skynet.models import Budget, RunRecord
+        from skynet.time import utc_now
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.sqlite3"
+            old = "2026-01-01T00:00:00.000000Z"
+            store = StateStore(path)
+            with store.transaction():
+                store.create_run(RunRecord("stale-pass", 1, RunStatus.RUNNING, old, Budget(), kind="memory"))
+                store.create_run(RunRecord("fresh-pass", 1, RunStatus.RUNNING, utc_now(), Budget(), kind="plan"))
+                store.connection.execute("UPDATE runs SET heartbeat_at=? WHERE run_id=?", (old, "stale-pass"))
+            store.close()
+            reactor = Reactor(FakeProvider(), {}, ReactorConfig(state_path=path))
+            reactor._close_orphan_runs()
+            statuses = {
+                row["run_id"]: row["status"]
+                for row in reactor.store.connection.execute("SELECT run_id, status FROM runs").fetchall()
+            }
+            self.assertEqual(statuses["stale-pass"], "interrupted")
+            self.assertEqual(statuses["fresh-pass"], "running")
+            reactor.close()
+
     def test_malformed_reboot_guard_is_quarantined_not_wedging(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

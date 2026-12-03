@@ -1,0 +1,1091 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyNet</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #141a22; --panel2: #1a212b; --panel3: #10161d;
+    --line: #262d38; --line2: #333c49;
+    --fg: #d6dde6; --dim: #8a97a6; --faint: #5c6874;
+    --accent: #79a6ff; --accent2: #a78bfa;
+    --ok: #5fd08a; --warn: #e4b165; --err: #f2718a; --tool: #7fd1c9;
+    --user: #ffb86b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.6 var(--sans); overflow: hidden; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  #app { display: grid; grid-template-columns: 306px 190px minmax(0, 1fr); height: 100vh; }
+
+  /* ---------- column 1: sessions ---------- */
+  #sessions { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--panel); border-right: 1px solid var(--line); }
+  #sessions > header { padding: 15px 16px 13px; border-bottom: 1px solid var(--line); }
+  #sessions > header h1 { font-size: 15px; margin: 0; letter-spacing: .4px; display: flex; align-items: center; gap: 8px; }
+  #sessions > header .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  /* The brand dot is the at-a-glance liveness light: red the moment the reactor
+     is not up, so a stopped or parked Sky is unmistakable without opening Settings. */
+  #sessions > header .dot.stopped { background: var(--err); box-shadow: 0 0 8px var(--err); }
+  #sessions > header .sub { color: var(--dim); font-size: 12px; margin-top: 5px; }
+  #session-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
+  .sess { padding: 9px 11px; border-radius: 9px; cursor: pointer; border: 1px solid transparent; margin-bottom: 2px; }
+  .sess:hover { background: var(--panel2); }
+  .sess.active { background: var(--panel2); border-color: var(--line2); }
+  .sess .row1 { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .sess .name { font-weight: 600; font-size: 13.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess .time { color: var(--faint); font-size: 11.5px; }
+  .sess .meta { color: var(--dim); font-size: 11.5px; margin-top: 3px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .badge { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line2); color: var(--dim); white-space: nowrap; font-weight: 500; }
+  .badge.live { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, transparent); }
+  .badge.completed { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+  .badge.blocked, .badge.failed { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+  .badge.interrupted { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+
+  /* ---------- column 2: phase tabs ---------- */
+  #tabs { display: flex; flex-direction: column; gap: 3px; padding: 14px 10px; min-width: 0; background: var(--panel3); border-right: 1px solid var(--line); }
+  #tabs .tabhead { color: var(--faint); font-size: 10.5px; letter-spacing: 1.2px; text-transform: uppercase; padding: 0 12px 8px; }
+  #tabs button {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+    text-align: left; background: none; border: 1px solid transparent; color: var(--dim);
+    padding: 9px 12px; cursor: pointer; font-size: 13px; border-radius: 8px; font-family: var(--sans);
+  }
+  #tabs button:hover { color: var(--fg); background: var(--panel); }
+  #tabs button.active { color: var(--fg); background: var(--panel); border-color: var(--line2); }
+  #tabs button.active .count { color: var(--accent); }
+  #tabs .count { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+
+  /* ---------- column 3: content ---------- */
+  #content { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  #content > header { padding: 14px 300px 12px 22px; border-bottom: 1px solid var(--line); background: var(--panel3); }
+  #content > header h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  #content > header .meta { color: var(--dim); font-size: 12px; margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  #content > header .meta b { color: var(--fg); font-weight: 600; }
+  .toolbar { display: flex; gap: 8px; margin-top: 10px; }
+  .toolbar button { background: var(--panel); border: 1px solid var(--line2); color: var(--dim); font: 12px var(--sans); padding: 4px 11px; border-radius: 7px; cursor: pointer; }
+  .toolbar button:hover { color: var(--fg); border-color: var(--accent); }
+  .toolbar button.on { color: var(--accent); border-color: var(--accent); }
+  #timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 100px; scroll-behavior: smooth; }
+  #timeline > .inner { max-width: 1040px; }
+
+  /* ---------- generic blocks ---------- */
+  .empty { color: var(--dim); padding: 46px 6px; text-align: center; }
+  .field { margin: 4px 0; }
+  .field b { color: var(--dim); font-weight: 500; }
+  .mono { font-family: var(--mono); }
+  pre { background: #0a0e13; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5; margin: 6px 0 0; max-height: 460px; }
+  code { font-family: var(--mono); font-size: .92em; background: #0a0e13; border: 1px solid var(--line); border-radius: 5px; padding: .5px 5px; }
+  pre code { border: none; background: none; padding: 0; }
+  .md h1, .md h2, .md h3, .md h4 { margin: 14px 0 6px; line-height: 1.3; }
+  .md h1 { font-size: 18px; } .md h2 { font-size: 16px; } .md h3 { font-size: 14.5px; } .md h4 { font-size: 13px; color: var(--dim); }
+  .md p { margin: 8px 0; }
+  .md ul, .md ol { margin: 8px 0; padding-left: 22px; }
+  .md li { margin: 3px 0; }
+  .md blockquote { margin: 8px 0; padding: 2px 12px; border-left: 3px solid var(--line2); color: var(--dim); }
+  .md hr { border: none; border-top: 1px solid var(--line); margin: 14px 0; }
+  .md pre { margin: 8px 0; }
+  details.raw > summary { cursor: pointer; color: var(--faint); font-size: 11.5px; margin-top: 8px; }
+  details.raw pre { max-height: 320px; }
+
+  /* ---------- transcript turns ---------- */
+  .turn { margin: 0 0 16px; }
+  .turn > .thead { display: flex; align-items: center; gap: 9px; margin: 2px 0 7px; color: var(--dim); font-size: 11.5px; }
+  .turn > .thead .who { color: var(--accent); font-weight: 600; }
+  .turn > .thead .sep { color: var(--faint); }
+  .turn > .prose { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 15px; }
+  .turn > .prose .md p:first-child { margin-top: 0; } .turn > .prose .md p:last-child { margin-bottom: 0; }
+
+  /* ---------- tool cards ---------- */
+  details.tool { border: 1px solid var(--line); border-left: 3px solid var(--tool); border-radius: 9px; margin: 7px 0 0 0; background: var(--panel2); }
+  details.tool.fail { border-left-color: var(--err); }
+  details.tool > summary { cursor: pointer; list-style: none; padding: 7px 12px; display: flex; align-items: center; gap: 9px; font-size: 12.5px; }
+  details.tool > summary::-webkit-details-marker { display: none; }
+  details.tool > summary:hover { background: color-mix(in srgb, var(--panel2) 60%, var(--panel)); border-radius: 8px; }
+  details.tool .ticon { font-size: 13px; }
+  details.tool .tname { font-family: var(--mono); color: var(--tool); font-weight: 600; flex: none; }
+  details.tool.fail .tname { color: var(--err); }
+  details.tool .tprim { color: var(--dim); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; min-width: 0; }
+  details.tool .tstate { margin-left: auto; flex: none; font-size: 11px; }
+  details.tool .tstate.good { color: var(--ok); } details.tool .tstate.bad { color: var(--err); }
+  details.tool > .tbody { padding: 0 12px 11px; overflow-x: auto; }
+  .stderr { color: var(--err); }
+  .denied { color: var(--warn); font-size: 12.5px; }
+  .meta-line { color: var(--faint); font-size: 11.5px; margin-top: 6px; }
+
+  /* connection cards (assistant text / memory / user) */
+  .card { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px; background: var(--panel); overflow: hidden; }
+  .card > .chead { padding: 8px 14px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--dim); }
+  .card > .chead .ico { font-size: 13px; }
+  .card > .chead .title { color: var(--fg); font-weight: 600; }
+  .card > .chead .at { margin-left: auto; color: var(--faint); }
+  .card > .cbody { padding: 12px 15px; }
+  .kbadge { font-size: 10.5px; padding: 1px 7px; border-radius: 6px; background: var(--panel2); border: 1px solid var(--line2); color: var(--dim); font-weight: 500; }
+  .conf { height: 5px; width: 62px; border-radius: 3px; background: var(--line); overflow: hidden; display: inline-block; vertical-align: middle; }
+  .conf > i { display: block; height: 100%; background: linear-gradient(90deg, var(--warn), var(--ok)); }
+
+  /* finish / conclusion */
+  .finish { border: 1px solid color-mix(in srgb, var(--ok) 45%, var(--line)); border-radius: 11px; margin: 9px 0 0; background: color-mix(in srgb, var(--ok) 6%, var(--panel)); overflow: hidden; }
+  .finish.blocked { border-color: color-mix(in srgb, var(--err) 45%, var(--line)); background: color-mix(in srgb, var(--err) 6%, var(--panel)); }
+  .finish > .fhead { padding: 9px 14px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  .finish > .fhead .fstatus { font-size: 11px; padding: 2px 9px; border-radius: 999px; background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+  .finish.blocked > .fhead .fstatus { background: color-mix(in srgb, var(--err) 20%, transparent); color: var(--err); }
+  .finish > .fbody { padding: 12px 15px; }
+  .finish .sect { margin-top: 11px; }
+  .finish .sect > .slabel { color: var(--faint); font-size: 10.5px; letter-spacing: .8px; text-transform: uppercase; margin-bottom: 4px; }
+
+  /* markers and dividers */
+  .marker { display: flex; align-items: center; gap: 10px; margin: 12px 0; color: var(--faint); font-size: 11.5px; }
+  .marker .ln { flex: 1; height: 1px; background: var(--line); }
+  .marker.hot { color: var(--warn); }
+  .notice { border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); background: color-mix(in srgb, var(--warn) 7%, var(--panel)); border-radius: 9px; padding: 9px 14px; margin: 8px 0; font-size: 12.5px; color: var(--warn); }
+  .err-card { border: 1px solid color-mix(in srgb, var(--err) 45%, var(--line)); background: color-mix(in srgb, var(--err) 7%, var(--panel)); border-radius: 9px; padding: 9px 14px; margin: 8px 0; font-size: 12.5px; }
+  .err-card b { color: var(--err); }
+
+  .telemetry { display: none; }
+  body.show-telemetry .telemetry { display: flex; }
+  .tel-line { align-items: center; gap: 8px; color: var(--faint); font-size: 11px; font-family: var(--mono); margin: 3px 0; padding-left: 4px; }
+
+  .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--dim); background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 7px; margin: 0 4px 4px 0; }
+
+  /* ---------- top-level view switcher (small, top-right corner) ---------- */
+  #seg { position: fixed; top: 12px; right: 16px; z-index: 60; display: flex; gap: 2px; padding: 3px;
+         border: 1px solid var(--line2); border-radius: 10px;
+         background: color-mix(in srgb, var(--panel) 90%, transparent); backdrop-filter: blur(6px);
+         box-shadow: 0 6px 18px rgba(0, 0, 0, .35); }
+  #seg button { position: relative; z-index: 1; background: none; border: 0; cursor: pointer; color: var(--dim);
+                font: 12px var(--sans); padding: 5px 12px; border-radius: 7px; transition: color .18s; }
+  #seg button:hover { color: var(--fg); }
+  #seg button.active { color: #0d1117; }
+  #seg .thumb { position: absolute; z-index: 0; border-radius: 7px; background: var(--accent);
+                transition: left .2s ease, width .2s ease; }
+
+  /* ---------- empty top-level views (Chat / Prompts / Settings) ---------- */
+  .view { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; }
+  .view.active { display: flex; }
+  .view .ph { max-width: 440px; padding: 0 24px; }
+  .view .ph .ico { font-size: 34px; }
+  .view .ph h2 { margin: 12px 0 6px; font-size: 19px; }
+  .view .ph p { color: var(--dim); margin: 0; }
+  .view .ph .soon { display: inline-block; margin-top: 15px; font-size: 10.5px; letter-spacing: 1px;
+                    text-transform: uppercase; color: var(--faint); border: 1px solid var(--line2);
+                    border-radius: 999px; padding: 3px 11px; }
+
+  /* ---------- chat view ---------- */
+  #view-chat.active { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; text-align: left; }
+  #chat-log { flex: 1; min-height: 0; overflow-y: auto; padding: 64px 20px 16px; }
+  #chat-log .inner { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+  .bubble { max-width: 78%; padding: 9px 13px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); }
+  .bubble.user { align-self: flex-end; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+  .bubble.agent { align-self: flex-start; }
+  .bubble.alert { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+  .bubble.question { border-color: color-mix(in srgb, var(--accent2) 45%, var(--line)); }
+  .bubble .bhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; color: var(--faint); font-size: 10.5px; letter-spacing: .4px; text-transform: uppercase; }
+  .bubble .btext { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .bubble .btext.md p:first-child { margin-top: 0; } .bubble .btext.md p:last-child { margin-bottom: 0; }
+  .bubble .receipt { margin-left: auto; text-transform: none; letter-spacing: .2px; color: var(--faint); }
+  .bubble .receipt.read { color: var(--ok); }
+  .composer { border-top: 1px solid var(--line); background: var(--panel3); padding: 12px 20px; }
+  .composer .wrap { max-width: 820px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  .composer textarea { flex: 1; resize: none; max-height: 160px; background: var(--panel); color: var(--fg); border: 1px solid var(--line2); border-radius: 10px; padding: 9px 12px; font: 13.5px/1.5 var(--sans); }
+  .composer textarea:focus { outline: none; border-color: var(--accent); }
+  .composer button { background: var(--accent); color: #0d1117; border: 0; border-radius: 10px; padding: 10px 16px; font: 600 13px var(--sans); cursor: pointer; }
+  .composer button:disabled { opacity: .5; cursor: default; }
+
+  /* ---------- prompts / settings panels ---------- */
+  #view-prompts.active, #view-settings.active { display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; text-align: left; }
+  .view > .panelbar { display: flex; align-items: center; gap: 12px; padding: 14px 300px 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel3); }
+  .view > .panelbar .grow { flex: 1; min-width: 0; font-size: 14px; }
+  .view > .panelbar .hint { color: var(--faint); font-size: 12px; margin-left: 8px; }
+  .view > .panelbar button { background: var(--accent); color: #0d1117; border: 0; border-radius: 9px; padding: 8px 14px; font: 600 13px var(--sans); cursor: pointer; }
+  .view > .panelbar button:disabled { opacity: .45; cursor: default; }
+  .apply-state { font-size: 12px; color: var(--dim); max-width: 320px; text-align: right; }
+  .apply-state.busy { color: var(--warn); } .apply-state.done { color: var(--ok); } .apply-state.failed { color: var(--err); }
+  .panelbody { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 60px; }
+  .panelbody > .wrap { max-width: 940px; margin: 0 auto; }
+  .prompt-card { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 14px; background: var(--panel); overflow: hidden; }
+  .prompt-card.dirty { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+  .prompt-card > .phead { display: flex; align-items: center; gap: 10px; padding: 9px 13px; border-bottom: 1px solid var(--line); }
+  .prompt-card > .phead .pname { font-weight: 600; font-size: 13px; }
+  .prompt-card > .phead .pbadge { font-size: 10.5px; color: var(--faint); border: 1px solid var(--line2); border-radius: 999px; padding: 1px 8px; }
+  .prompt-card > .phead button { margin-left: auto; background: var(--panel2); border: 1px solid var(--line2); color: var(--dim); font: 11.5px var(--sans); border-radius: 7px; padding: 3px 9px; cursor: pointer; }
+  .prompt-card > .phead button:hover { color: var(--fg); border-color: var(--accent); }
+  .prompt-card textarea { display: block; width: 100%; min-height: 44px; resize: none; overflow: hidden; background: #0a0e13; color: var(--fg); border: 0; padding: 11px 13px; font: 12px/1.5 var(--mono); }
+  .prompt-card textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--accent); }
+  .settings-row { display: flex; align-items: center; gap: 14px; padding: 13px 4px; border-bottom: 1px solid var(--line); }
+  .settings-row .sdesc { flex: 1; min-width: 0; }
+  .settings-row .stitle { font-weight: 600; font-size: 13.5px; }
+  .settings-row .ssub { color: var(--dim); font-size: 12px; }
+  .settings-row button { background: var(--panel); border: 1px solid var(--line2); color: var(--fg); border-radius: 8px; padding: 7px 14px; font: 12.5px var(--sans); cursor: pointer; }
+  .settings-row button:hover { border-color: var(--accent); }
+  .settings-row button.primary { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line2)); }
+  .settings-row button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, var(--line2)); }
+  .settings-note { margin-top: 14px; color: var(--dim); font-size: 12.5px; min-height: 18px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="sessions">
+    <header>
+      <h1><span class="dot" id="brand-dot"></span>SkyNet</h1>
+      <div class="sub" id="status">загрузка…</div>
+    </header>
+    <div id="session-list"></div>
+  </aside>
+
+  <nav id="tabs"><div class="tabhead">Фазы цикла</div></nav>
+
+  <main id="content">
+    <header>
+      <h2 id="detail-title">Выберите сессию</h2>
+      <div class="meta" id="detail-meta"></div>
+      <div class="toolbar">
+        <button id="tg-telemetry" title="служебные запросы к модели">⚙ Телеметрия</button>
+        <button id="tg-expand" title="раскрыть/свернуть выводы инструментов">Развернуть выводы</button>
+      </div>
+    </header>
+    <div id="timeline"><div class="inner"><div class="empty">Выберите сессию слева, затем фазу.</div></div></div>
+  </main>
+</div>
+
+<div id="seg"></div>
+
+<div class="view" id="view-chat">
+  <div class="chatlog" id="chat-log"></div>
+  <form class="composer" id="chat-form">
+    <div class="wrap">
+      <textarea id="chat-input" rows="1" placeholder="Сообщение организму — уйдёт в её inbox…"></textarea>
+      <button type="submit" id="chat-send">Отправить</button>
+    </div>
+  </form>
+</div>
+<div class="view" id="view-prompts">
+  <div class="panelbar">
+    <div class="grow"><b>Промпты</b><span class="hint" id="prompts-hint"></span></div>
+    <span class="apply-state" id="apply-state"></span>
+    <button id="prompts-apply" disabled>Применить и перезапустить</button>
+  </div>
+  <div class="panelbody" id="prompts-list"></div>
+</div>
+<div class="view" id="view-settings">
+  <div class="panelbar"><div class="grow"><b>Settings</b></div></div>
+  <div class="panelbody" id="settings-list"></div>
+</div>
+<script>
+"use strict";
+const TABS = [["plan", "Plan"], ["build", "Build"], ["memory", "Memory"], ["checkpoints", "Checkpoints"]];
+/* Top-level views: the whole three-pane session reader is only the first one.
+   Chat/Prompts/Settings are placeholders -- filling them means writing (an inbox
+   message, a prompt edit, the environment), which this read-only server lacks. */
+const VIEWS = [["sessions", "Sessions"], ["chat", "Chat"], ["prompts", "Prompts"], ["settings", "Settings"]];
+const state = { sessions: [], selected: null, tab: "plan", view: "sessions", detail: null, viewKey: null, viewSig: null, listSig: null, detailSig: null, chatSig: null, prompts: null, promptDrafts: {}, applyPoll: null, reactor: null };
+
+/* ============================ tiny helpers ============================ */
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const clip = (s, n) => { s = String(s == null ? "" : s); return s.length > n ? s.slice(0, n) + "…" : s; };
+function el(tag, props, children) {
+  const node = document.createElement(tag);
+  if (props) for (const [k, v] of Object.entries(props)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k === "html") node.innerHTML = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v);
+  }
+  for (const c of children || []) if (c) node.appendChild(c);
+  return node;
+}
+const preNode = (text, cls) => el("pre", { class: cls || "", text: String(text == null ? "" : text) });
+const rawJson = (obj) => obj === undefined || obj === null ? null : el("details", { class: "raw" }, [el("summary", { text: "JSON" }), preNode(JSON.stringify(obj, null, 2))]);
+
+/* ============================ markdown (safe subset) ============================ */
+function inline(s) {
+  const store = [];
+  s = s.replace(/`([^`]+)`/g, (m, a) => { store.push(a); return "\u0000" + (store.length - 1) + "\u0000"; });
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+       .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+       .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  s = s.replace(/\u0000(\d+)\u0000/g, (m, n) => "<code>" + store[+n] + "</code>");
+  return s;
+}
+function md(text) {
+  if (!text) return "";
+  const lines = esc(text).split("\n");
+  let out = "", i = 0, inCode = false, buf = [], list = null;
+  const flush = () => { if (list) { out += "</" + list + ">"; list = null; } };
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!inCode && /^\s*```/.test(line)) { flush(); inCode = true; buf = []; i++; continue; }
+    if (inCode) { if (/^\s*```\s*$/.test(line)) { inCode = false; out += "<pre><code>" + buf.join("\n") + "</code></pre>"; } else buf.push(line); i++; continue; }
+    if (/^\s*$/.test(line)) { flush(); i++; continue; }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) { flush(); out += "<h" + (h[1].length + 1) + ">" + inline(h[2]) + "</h" + (h[1].length + 1) + ">"; i++; continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) { flush(); out += "<hr>"; i++; continue; }
+    const bq = line.match(/^&gt;\s?(.*)$/);
+    if (bq) { flush(); out += "<blockquote>" + inline(bq[1]) + "</blockquote>"; i++; continue; }
+    const ul = line.match(/^\s*[-*]\s+(.*)$/);
+    if (ul) { if (list !== "ul") { flush(); out += "<ul>"; list = "ul"; } out += "<li>" + inline(ul[1]) + "</li>"; i++; continue; }
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (ol) { if (list !== "ol") { flush(); out += "<ol>"; list = "ol"; } out += "<li>" + inline(ol[1]) + "</li>"; i++; continue; }
+    flush(); out += "<p>" + inline(line) + "</p>"; i++;
+  }
+  flush();
+  if (inCode) out += "<pre><code>" + buf.join("\n") + "</code></pre>";
+  return out;
+}
+const mdDiv = (text) => el("div", { class: "md", html: md(text) });
+
+/* ============================ time / number formatting ============================ */
+function fmtTime(iso) { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleTimeString("ru-RU", { hour12: false }); }
+function fmtDateTime(iso) { if (!iso) return ""; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString("ru-RU", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }); }
+function humanTokens(n) { n = Number(n) || 0; if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + "M"; if (n >= 1e3) return Math.round(n / 1e3) + "k"; return String(n); }
+function duration(a, b) { if (!a || !b) return ""; const s = (new Date(b) - new Date(a)) / 1000; if (!isFinite(s) || s < 0) return ""; if (s < 90) return Math.round(s) + " с"; const m = s / 60; if (m < 90) return Math.round(m) + " мин"; return (m / 60).toFixed(1) + " ч"; }
+
+/* ============================ tool rendering ============================ */
+const TOOL_META = {
+  bash: { icon: "🖥", label: "bash", primary: (a) => a.command },
+  read: { icon: "📄", label: "read", primary: (a) => a.path },
+  write: { icon: "📝", label: "write", primary: (a) => a.path },
+  grep: { icon: "🔎", label: "grep", primary: (a) => (a.pattern || "") + (a.path ? "  ·  " + a.path : "") },
+  webfetch: { icon: "🌐", label: "webfetch", primary: (a) => a.url },
+  db: { icon: "🗃", label: "db", primary: (a) => a.sql },
+  structure: { icon: "🧩", label: "structure", primary: (a) => a.path || a.query || "" },
+  memory: { icon: "🧠", label: "memory", primary: (a) => a.action },
+  record_plan: { icon: "🗒", label: "record_plan", primary: () => "" },
+  finish: { icon: "🏁", label: "finish", primary: (a) => a.status },
+  send_message_to_user: { icon: "📨", label: "send_message_to_user", primary: () => "" },
+  read_inbox: { icon: "📥", label: "read_inbox", primary: () => "" },
+  get_file_contents: { icon: "📄", label: "github · get_file_contents", primary: (a) => `${a.owner}/${a.repo} · ${a.path}` },
+  search_code: { icon: "🔎", label: "github · search_code", primary: (a) => a.query },
+  search_repositories: { icon: "🔎", label: "github · search_repositories", primary: (a) => a.query },
+  get_repository_tree: { icon: "🌳", label: "github · tree", primary: (a) => `${a.owner}/${a.repo} · ${a.path || ""}` },
+  get_latest_release: { icon: "🏷", label: "github · latest_release", primary: (a) => `${a.owner}/${a.repo}` },
+  search_papers: { icon: "📚", label: "arxiv · search", primary: (a) => a.query },
+  download_paper: { icon: "📚", label: "arxiv · download", primary: (a) => a.paper_id },
+  read_paper: { icon: "📚", label: "arxiv · read", primary: (a) => a.paper_id },
+  ddg: { icon: "🦆", label: "ddg", primary: (a) => a.query },
+  invoke_tool: { icon: "🧰", label: "invoke_tool", primary: (a) => a.name },
+  describe_tool: { icon: "📘", label: "describe_tool", primary: (a) => a.name },
+};
+function toolMeta(name) {
+  if (TOOL_META[name]) return TOOL_META[name];
+  if (name && name.includes(".")) { const [, short] = name.split("."); if (TOOL_META[short]) return TOOL_META[short]; }
+  return { icon: "🔧", label: name || "?", primary: (a) => guessPrimary(a) };
+}
+function guessPrimary(a) {
+  if (!a || typeof a !== "object") return "";
+  for (const k of ["command", "path", "query", "url", "pattern", "sql", "name", "message", "content", "plan"]) if (a[k]) return a[k];
+  return "";
+}
+
+/* best-effort readable text from an MCP-style result ({ok, preview, full_result_in}) */
+function deepText(v, depth) {
+  depth = depth || 0;
+  if (v == null) return "";
+  if (typeof v === "string") {
+    const s = v.trim();
+    if ((s.startsWith("{") || s.startsWith("[")) && depth < 4) { try { return deepText(JSON.parse(s), depth + 1); } catch (e) { /* not json */ } }
+    return v;
+  }
+  if (Array.isArray(v)) return v.map((x) => deepText(x, depth + 1)).filter(Boolean).join("\n");
+  if (typeof v === "object") {
+    if (Array.isArray(v.content)) return v.content.map((c) => (typeof c === "string" ? c : deepText(c && c.text != null ? c.text : c, depth + 1))).join("\n");
+    for (const k of ["output", "text", "content", "body", "preview"]) if (v[k] != null) { const t = deepText(v[k], depth + 1); if (t) return t; }
+    return JSON.stringify(v, null, 2);
+  }
+  return String(v);
+}
+function resultText(res) {
+  if (!res) return "";
+  if (typeof res.preview === "string") { const t = deepText(res.preview); if (t) return t; }
+  for (const k of ["content", "result", "stdout", "output", "rows", "matches"]) if (res[k] != null) return deepText(res[k]);
+  return "";
+}
+
+function bodyFor(name, args, res) {
+  const wrap = el("div");
+  res = res || null;
+  if (res && res.policy_denied) { wrap.appendChild(el("div", { class: "denied", text: "⛔ " + (res.error || "policy denied") })); return wrap; }
+  if (name === "bash") {
+    if (res && res.stdout) wrap.appendChild(preNode(res.stdout));
+    if (res && res.stderr) wrap.appendChild(preNode(res.stderr, "stderr"));
+    if (res && res.returncode) wrap.appendChild(el("div", { class: "meta-line", text: "returncode " + res.returncode }));
+    if (res && res.ok === false && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error }));
+    if (!wrap.childNodes.length) wrap.appendChild(el("div", { class: "meta-line", text: res ? "(пустой вывод)" : "(нет результата)" }));
+    return wrap;
+  }
+  if (name === "read") {
+    if (res && res.content) wrap.appendChild(preNode(res.content));
+    else if (res && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error }));
+    if (res && res.total_lines != null) wrap.appendChild(el("div", { class: "meta-line", text: `строк ${res.returned_lines}/${res.total_lines}${res.truncated ? " · обрезано" : ""}` }));
+    return wrap;
+  }
+  if (name === "write") { if (args.content) wrap.appendChild(preNode(args.content)); if (res && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error })); if (!wrap.childNodes.length) wrap.appendChild(el("div", { class: "meta-line", text: res && res.ok ? "записано" : "без результата" })); return wrap; }
+  if (name === "grep") {
+    if (res && Array.isArray(res.matches)) wrap.appendChild(preNode(res.matches.join("\n") || "(нет совпадений)"));
+    if (res && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error }));
+    if (res && res.match_count != null) wrap.appendChild(el("div", { class: "meta-line", text: `совпадений ${res.match_count} · файлов ${res.files_scanned}${res.truncated ? " · обрезано" : ""}` }));
+    return wrap;
+  }
+  if (name === "db") {
+    if (res && Array.isArray(res.columns)) {
+      const table = el("table", { class: "mono", style: "border-collapse:collapse;font-size:12px" });
+      const head = el("tr"); res.columns.forEach((c) => head.appendChild(el("th", { text: c, style: "text-align:left;padding:3px 10px;border-bottom:1px solid #333c49;color:#8a97a6" })));
+      table.appendChild(head);
+      (res.rows || []).slice(0, 60).forEach((row) => { const tr = el("tr"); row.forEach((cell) => tr.appendChild(el("td", { text: cell == null ? "∅" : String(cell), style: "padding:3px 10px;border-bottom:1px solid #1a212b;max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" }))); table.appendChild(tr); });
+      wrap.appendChild(table);
+      wrap.appendChild(el("div", { class: "meta-line", text: `строк ${res.row_count}${res.truncated ? " · обрезано" : ""}` }));
+    } else if (res && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error }));
+    return wrap;
+  }
+  if (name === "memory") {
+    if (args.action === "remember" && args.content) { wrap.appendChild(mdDiv(args.content)); if (args.kind) wrap.appendChild(el("div", { class: "meta-line", text: `memory · ${args.kind} · conf ${args.confidence ?? "—"}` })); }
+    else if (args.action === "forget" || args.action === "search" || args.action === "pin" || args.action === "unpin" || args.action === "correct") { if (args.content) wrap.appendChild(mdDiv(args.content)); const t = resultText(res); if (t) wrap.appendChild(preNode(clip(t, 2000))); }
+    else { const t = resultText(res); if (t) wrap.appendChild(preNode(t)); }
+    return wrap;
+  }
+  if (name === "record_plan") {
+    if (args.plan) wrap.appendChild(mdDiv(args.plan));
+    if (Array.isArray(args.steps) && args.steps.length) { const ul = el("ul", { class: "md" }); args.steps.forEach((s) => ul.appendChild(el("li", { text: typeof s === "string" ? s : JSON.stringify(s) }))); wrap.appendChild(ul); }
+    return wrap;
+  }
+  if (name === "send_message_to_user") { wrap.appendChild(mdDiv(args.message)); if (args.severity) wrap.appendChild(el("div", { class: "meta-line", text: "severity: " + args.severity })); return wrap; }
+  if (name === "read_inbox") { const t = resultText(res); if (t) wrap.appendChild(preNode(t)); return wrap; }
+  // generic / MCP
+  const t = resultText(res);
+  if (t) wrap.appendChild(preNode(clip(t, 6000)));
+  else if (res && res.error) wrap.appendChild(el("div", { class: "denied", text: res.error }));
+  const aj = args && Object.keys(args).length ? rawJson(args) : null; if (aj) wrap.appendChild(aj);
+  if (!wrap.childNodes.length) wrap.appendChild(el("div", { class: "meta-line", text: "нет данных" }));
+  return wrap;
+}
+
+function finishCard(args, res) {
+  args = args || {};
+  const blocked = String(args.status || "").toUpperCase() !== "COMPLETED";
+  const card = el("div", { class: "finish" + (blocked ? " blocked" : "") });
+  card.appendChild(el("div", { class: "fhead" }, [
+    el("span", { class: "fstatus", text: args.status || "FINISH" }),
+    el("span", { text: blocked ? "Цикл остановлен с преградой" : "Цикл завершён" }),
+  ]));
+  const body = el("div", { class: "fbody" });
+  if (args.summary) body.appendChild(mdDiv(args.summary));
+  const list = (label, arr) => { if (!Array.isArray(arr) || !arr.length) return; const s = el("div", { class: "sect" }, [el("div", { class: "slabel", text: label + " (" + arr.length + ")" })]); const ul = el("ul", { class: "md" }); arr.forEach((x) => ul.appendChild(el("li", { text: typeof x === "string" ? x : JSON.stringify(x) }))); s.appendChild(ul); body.appendChild(s); };
+  list("evidence", args.evidence);
+  list("actions", args.actions);
+  list("changes", args.changes);
+  list("tests", args.tests);
+  list("citations", args.citations);
+  if (args.blocker) body.appendChild(el("div", { class: "sect" }, [el("div", { class: "slabel", text: "blocker" }), mdDiv(String(args.blocker))]));
+  if (args.next_hypothesis) body.appendChild(el("div", { class: "sect" }, [el("div", { class: "slabel", text: "next hypothesis" }), mdDiv(String(args.next_hypothesis))]));
+  if (res && res.ok === false) body.appendChild(el("div", { class: "sect" }, [el("div", { class: "slabel", text: "отказ finish" }), el("div", { class: "denied", text: res.error || "" }), res.hint ? el("div", { class: "meta-line", text: res.hint }) : null]));
+  card.appendChild(body);
+  return card;
+}
+
+function renderToolCall(call) {
+  const name = call.tool_name || call.name || "?";
+  const args = call.arguments || {};
+  const res = call.result;
+  if (name === "finish") return finishCard(args, res);
+  const meta = toolMeta(name);
+  const okFlag = res ? res.ok !== false : null;
+  const node = el("details", { class: "tool" + (okFlag === false ? " fail" : "") });
+  let prim = meta.primary(args); prim = prim ? String(prim).replace(/\s+/g, " ").trim() : "";
+  node.appendChild(el("summary", null, [
+    el("span", { class: "ticon", text: meta.icon }),
+    el("span", { class: "tname", text: meta.label }),
+    prim ? el("span", { class: "tprim", text: clip(prim, 200) }) : null,
+    el("span", { class: "tstate " + (okFlag === false ? "bad" : "good"), text: okFlag === false ? "✕" : (okFlag === true ? "✓" : "•") }),
+  ]));
+  try { node.appendChild(el("div", { class: "tbody" }, [bodyFor(name, args, res)])); } catch (e) { node.appendChild(el("div", { class: "tbody" }, [preNode(String(e))])); }
+  return node;
+}
+/* ============================ phase item renderers ============================ */
+function turnCard(item) {
+  const d = item.data || {};
+  const step = (d.step != null ? d.step : 0) + 1;
+  const head = el("div", { class: "thead" }, [
+    el("span", { class: "who", text: "🜲 модель" }),
+    el("span", { class: "sep", text: "·" }),
+    el("span", { text: "шаг " + step }),
+    d.usage_tokens ? el("span", { class: "sep", text: "·" }) : null,
+    d.usage_tokens ? el("span", { text: humanTokens(d.usage_tokens) + " токенов" }) : null,
+    el("span", { class: "at", style: "margin-left:auto;color:var(--faint)", text: fmtTime(item.at) }),
+  ]);
+  const box = el("div", { class: "turn" }, [head]);
+  if (d.text) box.appendChild(el("div", { class: "prose" }, [mdDiv(d.text)]));
+  for (const call of d.tool_calls || []) box.appendChild(renderToolCall(call));
+  return box;
+}
+
+function memoryCard(item) {
+  const d = item.data || {};
+  const pct = Math.round((Number(d.confidence) || 0) * 100);
+  const card = el("div", { class: "card" });
+  card.appendChild(el("div", { class: "chead" }, [
+    el("span", { class: "ico", text: "🧠" }),
+    el("span", { class: "kbadge", text: d.kind || "memory" }),
+    el("span", { class: "conf", title: "confidence " + pct + "%" }, [el("i", { style: "width:" + pct + "%" })]),
+    el("span", { class: "at", text: fmtTime(item.at) }),
+  ]));
+  const body = el("div", { class: "cbody" }, [mdDiv(d.content || "")]);
+  const meta = [d.lifecycle_stage, d.scope, d.status].filter(Boolean).join(" · ");
+  if (meta) body.appendChild(el("div", { class: "meta-line", text: meta }));
+  card.appendChild(body);
+  return card;
+}
+
+const PLAN_LABEL = {
+  plan_run_started: (d) => "план: запуск" + (d.trigger ? " (" + d.trigger + ")" : ""),
+  planner_generation_started: (d) => "генерация плана" + (d.trigger ? " · " + d.trigger : ""),
+  planner_generation_finished: (d) => "генерация завершена" + (d.status ? " · " + d.status : "") + (d.proposal_count != null ? " · предложений " + d.proposal_count : ""),
+  planner_decision: (d) => { const sel = d.selected_task_id || d.selected_workstream_id; return "решение: " + (sel ? "выбрано " + sel : "работа предложена") + (d.reason ? " — " + d.reason : ""); },
+  planner_retry: (d) => "повтор #" + (d.reask || "?") + (d.reason ? ": " + clip(d.reason, 120) : ""),
+  planner_backoff: () => "пауза планировщика",
+  planner_no_work: () => "нечего выбирать",
+  planner_proposal_accepted: () => "предложение принято",
+  planner_proposal_rejected: (d) => "предложение отклонено" + (d.reason ? ": " + clip(d.reason, 120) : ""),
+  planner_paraphrase_deduplicated: () => "дедупликация перефразировки",
+  goal_proposal_rejected: (d) => "цель отклонена" + (d.reason ? ": " + clip(d.reason, 100) : ""),
+  plan_run_finished: (d) => "план завершён" + (d.status ? " · " + d.status : ""),
+  plan_recorded: (d) => "план записан",
+  plan_observation: (d) => "наблюдение плана",
+  planner_memory_recall: (d) => "воспоминания планировщика",
+  planner_task_exhausted: (d) => "задача исчерпана",
+};
+function planEventLine(item) {
+  const d = item.data || {};
+  const fn = PLAN_LABEL[item.kind];
+  const text = fn ? fn(d) : item.kind;
+  const hot = ["planner_retry", "planner_proposal_rejected", "goal_proposal_rejected", "planner_task_exhausted", "planner_no_work"].includes(item.kind);
+  const line = el("div", { class: "marker" + (hot ? " hot" : "") }, [
+    el("span", { text: "▸" }), el("span", { text: text }), el("span", { class: "ln" }), el("span", { text: fmtTime(item.at) }),
+  ]);
+  if (item.kind === "planner_decision" && Array.isArray(d.candidates) && d.candidates.length) { /* keep compact */ }
+  return line;
+}
+
+function envelopeCard(item) {
+  const d = item.data || {};
+  const card = el("div", { class: "card" });
+  card.appendChild(el("div", { class: "chead" }, [el("span", { class: "ico", text: "⚡" }), el("span", { class: "title", text: "Стартовый конверт" }), el("span", { class: "at", text: fmtTime(item.at) })]));
+  const body = el("div", { class: "cbody" });
+  const field = (label, val) => { if (val == null || val === "" || (Array.isArray(val) && !val.length)) return; body.appendChild(el("div", { class: "field" }, [el("b", { text: label + ": " }), el("span", { text: String(val) })])); };
+  field("пробуждение", d.wake_cause);
+  const ip = d.intention;
+  if (typeof ip === "string") field("намерение", ip);
+  else if (ip && typeof ip === "object") {
+    field("намерение", ip.title || ip.summary || ip.goal);
+    if (ip.why_now) field("почему сейчас", clip(ip.why_now, 480));
+    const rji = rawJson(ip); if (rji) body.appendChild(rji);
+  }
+  const np = d.next_plan;
+  if (typeof np === "string") field("план", np);
+  else if (np && typeof np === "object") {
+    if (np.initial_prompt) field("план", clip(np.initial_prompt, 700));
+    const rjn = rawJson(np); if (rjn) body.appendChild(rjn);
+  }
+  if (Array.isArray(d.active_goals)) field("цели", d.active_goals.map((g) => g.title || g.goal_id).join("; "));
+  if (Array.isArray(d.pending_work)) field("выбранная работа", d.pending_work.map((w) => w.title || w.task_id).join("; "));
+  if (Array.isArray(d.observations)) {
+    const obs = el("div", { class: "field" }, [el("b", { text: "наблюдения: " })]);
+    d.observations.forEach((o) => { if (o && o.kind) obs.appendChild(el("span", { class: "pill", text: o.kind })); });
+    body.appendChild(obs);
+  }
+  const rj = rawJson(d); if (rj) body.appendChild(rj);
+  card.appendChild(body);
+  return card;
+}
+
+function proposalCard(item) {
+  const d = item.data || {};
+  const card = el("div", { class: "card" });
+  card.appendChild(el("div", { class: "chead" }, [
+    el("span", { class: "ico", text: "💡" }), el("span", { class: "title", text: clip(d.title || "предложение", 90) }),
+    el("span", { class: "kbadge", text: d.status || "" }), el("span", { class: "at", text: fmtTime(item.at) }),
+  ]));
+  const body = el("div", { class: "cbody" });
+  const field = (label, val) => { if (!val) return; body.appendChild(el("div", { class: "field" }, [el("b", { text: label + ": " }), el("span", { text: String(val) })])); };
+  field("проблема", d.problem); field("гипотеза", d.hypothesis); field("ожидаемый факт", d.expected_new_fact); field("валидация", d.validation); field("отклонено", d.rejection_reason);
+  card.appendChild(body);
+  return card;
+}
+
+function plannerAttemptCard(item) {
+  const d = item.data || {};
+  return el("div", { class: "card" }, [
+    el("div", { class: "chead" }, [el("span", { class: "ico", text: "🧭" }), el("span", { class: "title", text: "Планировщик · " + (d.status || "") }), el("span", { class: "at", text: fmtTime(item.at) })]),
+    el("div", { class: "cbody" }, [
+      el("div", { class: "field" }, [el("b", { text: "триггер: " }), el("span", { text: d.trigger || "—" })]),
+      d.proposal_count != null ? el("div", { class: "field" }, [el("b", { text: "предложений: " }), el("span", { text: String(d.proposal_count) })]) : null,
+      d.failure ? el("div", { class: "field" }, [el("b", { text: "исход: " }), el("span", { text: d.failure })]) : null,
+    ]),
+  ]);
+}
+
+const MEMORY_LABEL = {
+  memory_loop_started: (d) => "консолидация началась · событий эпизода " + (d.episode_events ?? "?"),
+  memory_loop_finished: (d) => "консолидация завершена" + (d.memory_candidates != null ? " · кандидатов " + d.memory_candidates : "") + (d.degraded ? " · деградация" : ""),
+  memory_loop_failed: () => "консолидация сорвалась",
+  memory_run_started: () => "проход памяти начался",
+  memory_consolidated: (d) => "сжато: версия " + d.input_version + " → " + d.output_version + " · +" + d.memory_count + " памяти",
+  memory_event: (d) => "память: +" + (d.added ?? 0) + (d.superseded ? " · заменено " + d.superseded : ""),
+};
+function memoryEventLine(item) {
+  const d = item.data || {};
+  const fn = MEMORY_LABEL[item.kind];
+  const hot = item.kind === "memory_consolidated" || item.kind === "memory_loop_failed";
+  const mp = item.kind === "memory_event" && Array.isArray(d.memory_ids) ? d.memory_ids.map((id) => ({ memory_id: id })) : null;
+  const line = el("div", { class: "marker" + (hot ? " hot" : "") }, [el("span", { text: "▸" }), el("span", { text: fn ? fn(d) : item.kind }), el("span", { class: "ln" }), el("span", { text: fmtTime(item.at) })]);
+  return line;
+}
+
+const CP_LABEL = {
+  checkpoint: (d) => "🏁 чекпоинт · generation " + (d.generation ?? "—") + " · память +" + (d.memory_count ?? 0),
+  memory_consolidated: (d) => "🧠 сжатие: версия " + d.input_version + " → " + d.output_version + " · +" + d.memory_count,
+  context_compacted: (d) => "✂ контекст сжат · ~" + (d.estimated_tokens_before ?? "?") + " токенов → " + (d.messages_after ?? "?") + " сообщений",
+  history_pruned: (d) => "🧹 история обрезана (" + (d.run_count ?? d.removed ?? "?") + ")",
+  history_compacted: () => "🧹 история сжата",
+  criterion_epoch_started: (d) => "флаг критерия: " + (d.epoch ?? d.criterion ?? ""),
+  lifecycle_transition: (d) => "🔁 переход: " + (d.from || "?") + " → " + (d.to || "?"),
+};
+function checkpointCard(item) {
+  const d = item.data || {};
+  const fn = CP_LABEL[item.type];
+  const hot = item.type === "checkpoint";
+  const row = el("div", { class: "marker" + (hot ? " hot" : "") }, [el("span", { class: "ln" }), el("span", { text: fn ? fn(d) : item.type }), el("span", { class: "ln" })]);
+  return row;
+}
+
+function renderItem(item) {
+  const t = item.type, d = item.data || {};
+  if (t === "assistant") return turnCard(item);
+  if (t === "step") {
+    const tel = el("div", { class: "telemetry tel-line" });
+    if (item.kind === "provider_request") {
+      const bits = [`запрос к модели`, d.model, d.message_count != null ? d.message_count + " сообщ" : null, d.request_chars != null ? (Math.round(d.request_chars / 1000) + "k симв") : null, d.gap_seconds != null ? "пауза " + d.gap_seconds + "с" : null].filter(Boolean);
+      tel.textContent = "⚙ " + bits.join("  ·  ");
+    } else { tel.textContent = "⚙ " + item.kind; }
+    return tel;
+  }
+  if (t === "notice") return el("div", { class: "notice", text: "⚠ " + item.kind + (d && Object.keys(d).length ? " · " + JSON.stringify(d) : "") });
+  if (t === "error") return el("div", { class: "err-card" }, [el("b", { text: "ошибка провайдера " }), el("span", { text: JSON.stringify(d) })]);
+  if (t === "compaction") return el("div", { class: "marker hot" }, [el("span", { class: "ln" }), el("span", { text: "✂ контекст сжат · ~" + (d.estimated_tokens_before ?? "?") + " токенов → " + (d.messages_after ?? "?") + " сообщений" }), el("span", { class: "ln" })]);
+  if (t === "envelope") return envelopeCard(item);
+  if (t === "proposal") return proposalCard(item);
+  if (t === "planner_attempt") return plannerAttemptCard(item);
+  if (t === "planner_event") return planEventLine(item);
+  if (t === "memory") return memoryCard(item);
+  if (t === "memory_event") return memoryEventLine(item);
+  if (["checkpoint", "memory_consolidated", "context_compacted", "history_pruned", "history_compacted", "criterion_epoch_started", "lifecycle_transition"].includes(t)) return checkpointCard(item);
+  // fallback
+  const card = el("div", { class: "card" }, [el("div", { class: "chead" }, [el("span", { class: "title", text: item.kind || t }), el("span", { class: "at", text: fmtTime(item.at) })]), el("div", { class: "cbody" }, [rawJson(d)])]);
+  return card;
+}
+
+/* ============================ sessions / navigation ============================ */
+function sessionName(s) {
+  // The list endpoint carries the stable ordinal (`index`); a session detail
+  // does not, so the header resolves it against the loaded list. When the cycle
+  // was named, the number stays on the left and the name follows ("4. NASDAQ Composite").
+  const idx = s.index != null ? s.index : ((state.sessions.find((x) => x.id === s.id) || {}).index);
+  const num = idx != null ? idx : "?";
+  const title = (s.title || "").trim();
+  return title ? num + ". " + title : "Session #" + num;
+}
+function statusBadge(s) {
+  if (!s.current) return el("span", { class: "badge " + (s.status || ""), text: s.status || "—" });
+  if (reactorActive()) return el("span", { class: "badge live", text: "live" });
+  // The tail after the last checkpoint is always a session, so "live" here would
+  // lie whenever the reactor is down: say what the unit is actually doing.
+  return el("span", { class: "badge", text: reactorInfo().parked ? "parked" : "stopped" });
+}
+function reactorInfo() { return state.reactor || {}; }
+function reactorActive() { return !!reactorInfo().active; }
+function reactorSuffix() {
+  const r = reactorInfo();
+  if (r.active) { const live = state.sessions.find((s) => s.current); return live ? " · идёт " + sessionName(live) : " · работает"; }
+  if (r.parked) return " · остановлен (припаркован)";
+  return " · остановлен";
+}
+async function getJSON(url) { const res = await fetch(url); if (!res.ok) throw new Error(res.status + " " + url); return res.json(); }
+
+async function loadSessions(force) {
+  const data = await getJSON("/api/sessions");
+  state.reactor = data.reactor || null;
+  // The brand dot is the liveness light: green only while the unit is up.
+  document.getElementById("brand-dot").classList.toggle("stopped", !reactorActive());
+  // The reactor state is part of the signature: it can change without a new
+  // session (a stop between cycles), and the header must follow it.
+  const sig = JSON.stringify({ sessions: data.sessions, reactor: state.reactor });
+  if (!force && sig === state.listSig) return false;
+  state.listSig = sig;
+  state.sessions = data.sessions || [];
+  const done = state.sessions.filter((s) => !s.current).length;
+  document.getElementById("status").textContent = done + " завершено" + reactorSuffix();
+  renderList();
+  return true;
+}
+function renderList() {
+  const list = document.getElementById("session-list");
+  const keep = list.scrollTop;
+  list.replaceChildren();
+  if (!state.sessions.length) { list.appendChild(el("div", { class: "empty", text: "пока пусто" })); return; }
+  for (const s of state.sessions) {
+    list.appendChild(el("div", { class: "sess" + (s.id === state.selected ? " active" : ""), onclick: () => select(s.id) }, [
+      el("div", { class: "row1" }, [el("span", { class: "name", text: sessionName(s) }), statusBadge(s)]),
+      el("div", { class: "time", text: fmtDateTime(s.started_at) + (s.ended_at ? "  ·  " + duration(s.started_at, s.ended_at) : "") }),
+      el("div", { class: "meta" }, [
+        el("span", { text: s.steps + " шагов" }),
+        el("span", { text: humanTokens(s.tokens) + " ток" }),
+        s.memory_count ? el("span", { text: "память +" + s.memory_count }) : null,
+        s.generation != null ? el("span", { text: "gen " + s.generation }) : null,
+      ]),
+    ]));
+  }
+  list.scrollTop = keep;
+}
+async function select(id) {
+  state.selected = id;
+  renderList();
+  try { state.detail = await getJSON("/api/sessions/" + id); } catch (e) { state.detail = null; }
+  state.detailSig = JSON.stringify(state.detail);
+  renderDetailHeader(); renderTabs();
+  await loadTab(state.tab, true);
+}
+function renderDetailHeader() {
+  const d = state.detail, title = document.getElementById("detail-title"), meta = document.getElementById("detail-meta");
+  if (!d) { title.textContent = "Сессия недоступна"; meta.replaceChildren(); return; }
+  title.replaceChildren(el("span", { text: sessionName(d) }), statusBadge(d));
+  const parts = [
+    ["начало", fmtDateTime(d.started_at)],
+    [d.ended_at ? "конец" : "статус", d.ended_at ? fmtDateTime(d.ended_at) + " (" + duration(d.started_at, d.ended_at) + ")" : (reactorActive() ? "идёт" : "остановлен")],
+    ["generation", d.generation != null ? String(d.generation) : "—"],
+    ["шагов", String(d.steps)],
+    ["токенов", humanTokens(d.tokens)],
+    ["память", "+" + d.memory_count],
+  ];
+  meta.replaceChildren(...parts.map(([k, v]) => el("span", null, [el("b", { text: k + ": " }), el("span", { text: v })])));
+}
+function renderTabs() {
+  const nav = document.getElementById("tabs");
+  const counts = (state.detail && state.detail.counts) || {};
+  const head = el("div", { class: "tabhead", text: "Фазы цикла" });
+  nav.replaceChildren(head);
+  for (const [key, label] of TABS) {
+    nav.appendChild(el("button", { class: key === state.tab ? "active" : "", onclick: () => { state.tab = key; renderTabs(); loadTab(key); } }, [
+      el("span", { text: label }),
+      el("span", { class: "count", text: counts[key] != null ? String(counts[key]) : "" }),
+    ]));
+  }
+}
+async function loadTab(tab, force) {
+  const timeline = document.getElementById("timeline");
+  if (state.selected === null) return;
+  const key = state.selected + "|" + tab;
+  let page;
+  try { page = await getJSON(`/api/sessions/${state.selected}/messages?tab=${tab}&limit=2000`); }
+  catch (e) {
+    if (state.viewKey !== key) { timeline.replaceChildren(el("div", { class: "inner" }, [el("div", { class: "empty", text: "ошибка: " + e.message })])); state.viewKey = key; state.viewSig = null; }
+    return;
+  }
+  const items = page.items || [];
+  const last = items.length ? (items[items.length - 1].at || "") : "";
+  const sig = (page.total || 0) + "|" + items.length + "|" + last;
+  // A periodic refresh must not disturb what the reader is looking at: repaint
+  // only when the data changed, and carry the open/closed tool cards and the
+  // scroll position across that repaint.
+  if (!force && state.viewKey === key && state.viewSig === sig) return;
+  const sameView = state.viewKey === key;
+  const openMap = {};
+  if (sameView) timeline.querySelectorAll("details.tool").forEach((d, i) => { openMap[i] = d.open; });
+  const keepScroll = sameView ? timeline.scrollTop : 0;
+  const inner = el("div", { class: "inner" });
+  if (!items.length) inner.appendChild(el("div", { class: "empty", text: "в этой фазе пока пусто" }));
+  else for (const it of items) { const node = renderItem(it); if (node) inner.appendChild(node); }
+  timeline.replaceChildren(inner);
+  if (sameView) {
+    timeline.querySelectorAll("details.tool").forEach((d, i) => { if (i in openMap) d.open = openMap[i]; });
+    timeline.scrollTop = keepScroll;
+  }
+  state.viewKey = key;
+  state.viewSig = sig;
+}
+async function refresh() {
+  try {
+    await loadSessions(false);
+    if (state.selected === null && state.sessions.length) { await select(state.sessions[0].id); return; }
+    if (state.selected !== null) {
+      try {
+        const detail = await getJSON("/api/sessions/" + state.selected);
+        const sig = JSON.stringify(detail);
+        if (sig !== state.detailSig) { state.detailSig = sig; state.detail = detail; renderDetailHeader(); renderTabs(); }
+      } catch (e) { /* keep the previous detail */ }
+      await loadTab(state.tab);
+    }
+  } catch (e) { /* transient */ }
+}
+
+/* ============================ top-level view switcher ============================ */
+function renderSeg() {
+  const seg = document.getElementById("seg");
+  seg.replaceChildren(el("div", { class: "thumb" }));
+  for (const [key, label] of VIEWS) {
+    seg.appendChild(el("button", { class: key === state.view ? "active" : "", "data-view": key, text: label, onclick: () => setView(key) }));
+  }
+  positionThumb();
+}
+function positionThumb() {
+  const seg = document.getElementById("seg");
+  const btn = seg.querySelector("button.active"), thumb = seg.querySelector(".thumb");
+  if (!btn || !thumb) return;
+  thumb.style.left = btn.offsetLeft + "px";
+  thumb.style.width = btn.offsetWidth + "px";
+  thumb.style.top = btn.offsetTop + "px";
+  thumb.style.height = btn.offsetHeight + "px";
+}
+function setView(name) {
+  if (name === state.view) return;
+  state.view = name;
+  document.getElementById("app").style.display = name === "sessions" ? "" : "none";
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
+  renderSeg();
+  // Leaving Sessions pauses the 15s poll (the interval below checks state.view);
+  // coming back repaints at once instead of waiting for the next tick.
+  if (name === "sessions") refresh();
+  else if (name === "chat") loadChat(true);
+  else if (name === "prompts") { loadPrompts(true); refreshApplyState(); }
+  else if (name === "settings") { renderSettings(); loadSessions(true).then(() => { if (state.view === "settings") renderSettings(); }).catch(() => {}); }
+}
+window.addEventListener("resize", positionThumb);
+
+/* ============================ chat ============================ */
+const CHAT_LABEL = { user_message: "вы", user_answer: "ответ", agent_message: "SkyNet", user_question: "вопрос", agent_response: "отчёт", alert: "алерт" };
+async function loadChat(force) {
+  let data;
+  try { data = await getJSON("/api/chat?limit=300"); } catch (e) { return; }
+  const sig = JSON.stringify(data.messages);
+  if (!force && sig === state.chatSig) return;
+  state.chatSig = sig;
+  renderChat(data.messages || []);
+}
+function renderChat(messages) {
+  const log = document.getElementById("chat-log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  const keep = log.scrollTop;
+  const inner = el("div", { class: "inner" });
+  if (!messages.length) inner.appendChild(el("div", { class: "empty", text: "Напишите организму — сообщение уйдёт в её inbox." }));
+  else for (const m of messages) inner.appendChild(chatBubble(m));
+  log.replaceChildren(inner);
+  log.scrollTop = atBottom ? log.scrollHeight : keep;
+}
+function chatBubble(m) {
+  const extra = m.kind === "alert" ? " alert" : m.kind === "user_question" ? " question" : "";
+  const head = el("div", { class: "bhead" }, [el("span", { text: CHAT_LABEL[m.kind] || m.kind }), el("span", { text: fmtDateTime(m.at) })]);
+  // The bot's own receipts: 👀 once queued, 👍 once a run carried it to the model.
+  if (m.role === "user") head.appendChild(el("span", { class: "receipt" + (m.read ? " read" : ""), text: m.read ? "👍 посмотрела" : "👀 ждёт" }));
+  const body = m.role === "agent"
+    ? el("div", { class: "btext md", html: md(m.text) })
+    : el("div", { class: "btext", text: m.text });
+  return el("div", { class: "bubble " + (m.role === "user" ? "user" : "agent") + extra }, [head, body]);
+}
+async function sendChat() {
+  const input = document.getElementById("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  const button = document.getElementById("chat-send");
+  button.disabled = true;
+  try {
+    const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    if (!res.ok) throw new Error(res.status);
+    input.value = "";
+    input.style.height = "auto";
+    state.chatSig = null;
+    await loadChat(true);
+  } catch (e) {
+    // Keep the text in the box: a failed send must not lose what was typed.
+    document.getElementById("chat-log").appendChild(el("div", { class: "notice", text: "не удалось отправить: " + e.message }));
+  } finally {
+    button.disabled = false;
+    input.focus();
+  }
+}
+document.getElementById("chat-form").addEventListener("submit", (e) => { e.preventDefault(); sendChat(); });
+document.getElementById("chat-input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } });
+document.getElementById("chat-input").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 160) + "px"; });
+
+/* ============================ prompts ============================ */
+const PROMPT_JSON_KINDS = new Set(["roadmap", "memories"]);
+const isJsonKind = (p) => p.kind === "roadmap" || p.kind === "memories";
+const promptText = (p) => (isJsonKind(p) ? JSON.stringify(p.value, null, 2) : p.value);
+const promptDirty = (p) => state.promptDrafts[p.name] !== undefined && state.promptDrafts[p.name] !== promptText(p);
+const anyPromptDirty = () => (state.prompts || []).some(promptDirty);
+function updateApplyButton() {
+  const btn = document.getElementById("prompts-apply");
+  if (!btn) return;
+  const dirty = anyPromptDirty();
+  btn.disabled = !dirty;
+  const hint = document.getElementById("prompts-hint");
+  if (hint) hint.textContent = dirty ? "есть неприменённые правки" : "";
+}
+async function loadPrompts() {
+  let data;
+  try { data = await getJSON("/api/prompts"); } catch (e) { return; }
+  state.prompts = data.prompts || [];
+  renderPrompts();
+}
+function growArea(area) {
+  area.style.height = "auto";
+  area.style.height = area.scrollHeight + "px";
+}
+function renderPrompts() {
+  const host = document.getElementById("prompts-list");
+  const wrap = el("div", { class: "wrap" });
+  for (const p of state.prompts || []) {
+    const card = el("div", { class: "prompt-card" + (promptDirty(p) ? " dirty" : "") });
+    const head = el("div", { class: "phead" }, [
+      el("span", { class: "pname", text: p.label }),
+      el("span", { class: "pbadge", text: p.kind }),
+    ]);
+    const area = el("textarea", { spellcheck: "false" });
+    area.value = state.promptDrafts[p.name] !== undefined ? state.promptDrafts[p.name] : promptText(p);
+    area.addEventListener("input", () => {
+      state.promptDrafts[p.name] = area.value;
+      card.classList.toggle("dirty", promptDirty(p));
+      growArea(area);
+      updateApplyButton();
+    });
+    card.appendChild(head);
+    card.appendChild(area);
+    wrap.appendChild(card);
+  }
+  host.replaceChildren(wrap);
+  // Grow after the nodes are in the DOM: scrollHeight is 0 for a detached textarea.
+  host.querySelectorAll("textarea").forEach(growArea);
+  updateApplyButton();
+}
+async function applyPrompts() {
+  const edits = {};
+  for (const p of state.prompts || []) {
+    if (!promptDirty(p)) continue;
+    const draft = state.promptDrafts[p.name];
+    if (isJsonKind(p)) {
+      try { edits[p.name] = JSON.parse(draft); } catch (e) { setApplyState("failed", "некорректный JSON: " + p.label); return; }
+    } else edits[p.name] = draft;
+  }
+  if (!Object.keys(edits).length) return;
+  setApplyState("committing", "отправляю…");
+  try {
+    const res = await fetch("/api/prompts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ edits }) });
+    if (!res.ok) { const b = await res.json().catch(() => ({})); setApplyState("failed", b.error || ("HTTP " + res.status)); return; }
+  } catch (e) { setApplyState("failed", "не удалось отправить: " + e.message); return; }
+  startApplyPoll();
+}
+const APPLY_LABELS = { idle: "", committing: "коммит", stopping: "остановка", checking: "проверка", done: "готово", failed: "ошибка" };
+function setApplyState(name, detail) {
+  const node = document.getElementById("apply-state");
+  if (!node) return;
+  node.className = "apply-state " + (name === "done" ? "done" : name === "failed" ? "failed" : name === "idle" ? "" : "busy");
+  node.textContent = (APPLY_LABELS[name] || name) + (detail ? " · " + detail : "");
+}
+function startApplyPoll() {
+  if (state.applyPoll) clearInterval(state.applyPoll);
+  const tick = async () => {
+    let s;
+    try { s = await getJSON("/api/prompts/apply"); } catch (e) { return; }
+    setApplyState(s.state, s.detail);
+    if (!s.running && (s.state === "done" || s.state === "failed")) {
+      clearInterval(state.applyPoll);
+      state.applyPoll = null;
+      state.promptDrafts = {};
+      await loadPrompts();
+    }
+  };
+  state.applyPoll = setInterval(tick, 1000);
+  tick();
+}
+async function refreshApplyState() {
+  let s;
+  try { s = await getJSON("/api/prompts/apply"); } catch (e) { return; }
+  setApplyState(s.state, s.detail);
+  if (s.running) startApplyPoll();
+}
+document.getElementById("prompts-apply").addEventListener("click", applyPrompts);
+
+/* ============================ settings ============================ */
+const SETTINGS_ACTIONS = [
+  { action: "stop", title: "Остановить", sub: "Припарковать реактор (owner-park); revive-таймер не поднимет.", button: "Стоп" },
+  { action: "start", title: "Запустить", sub: "Снять парк и запустить реактор.", button: "Старт", primary: true },
+  { action: "clean-start", title: "Clean Start", sub: "Архивирует state/, стирает его и поднимает всё заново; WebUI перезапустится.", button: "Clean Start", danger: true },
+  { action: "reset-memory", title: "Обнулить память", sub: "Сбрасывает рабочий контекст; goals/tasks/memories сохраняются.", button: "Обнулить", danger: true },
+  { action: "reset-chat", title: "Обнулить Chat", sub: "Удаляет всю переписку: inbox и outbox.", button: "Обнулить", danger: true },
+  { action: "reset-archive", title: "Обнулить архив сессий", sub: "Удаляет state/sessions.sqlite3; реактор пересоздаст.", button: "Обнулить", danger: true },
+];
+function reactorStateRow() {
+  const r = reactorInfo();
+  const label = r.active ? "работает" : r.parked ? "остановлен (припаркован)" : r.unit === "failed" ? "упал" : "остановлен";
+  const sub = label + (r.reason ? " · " + r.reason : "");
+  return el("div", { class: "settings-row" }, [
+    el("div", { class: "sdesc" }, [el("div", { class: "stitle", text: "Состояние реактора" }), el("div", { class: "ssub", text: sub })]),
+    el("span", { class: "badge" + (r.active ? " live" : ""), text: r.unit || "inactive" }),
+  ]);
+}
+function renderSettings() {
+  const host = document.getElementById("settings-list");
+  const wrap = el("div", { class: "wrap" });
+  wrap.appendChild(reactorStateRow());
+  for (const item of SETTINGS_ACTIONS) {
+    const cls = item.danger ? "danger" : item.primary ? "primary" : "";
+    wrap.appendChild(el("div", { class: "settings-row" }, [
+      el("div", { class: "sdesc" }, [el("div", { class: "stitle", text: item.title }), el("div", { class: "ssub", text: item.sub })]),
+      el("button", { class: cls, text: item.button, onclick: () => runSetting(item) }),
+    ]));
+  }
+  wrap.appendChild(el("div", { class: "settings-note", id: "settings-note" }));
+  host.replaceChildren(wrap);
+}
+async function runSetting(item) {
+  if (item.danger && !window.confirm(item.title + " — точно? Отменить это будет нельзя.")) return;
+  document.getElementById("settings-note").textContent = "выполняю: " + item.title + "…";
+  let text;
+  try {
+    const res = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: item.action }) });
+    const body = await res.json().catch(() => ({}));
+    if (body.reactor) state.reactor = body.reactor;
+    text = (body.ok ? "✓ " : "✗ ") + (body.detail || body.error || ("HTTP " + res.status));
+  } catch (e) {
+    text = "✗ " + e.message + (item.action === "clean-start" ? " (ожидаемо: сервис перезапускается)" : "");
+  }
+  // Refresh the real unit state, then repaint: the note is rebuilt with the list,
+  // so it is restored afterwards.
+  try { await loadSessions(true); } catch (e) { /* transient */ }
+  renderSettings();
+  document.getElementById("settings-note").textContent = text;
+}
+
+/* toolbar */
+document.getElementById("tg-telemetry").addEventListener("click", (e) => { document.body.classList.toggle("show-telemetry"); e.currentTarget.classList.toggle("on"); });
+document.getElementById("tg-expand").addEventListener("click", (e) => {
+  const anyClosed = [...document.querySelectorAll("details.tool")].some((d) => !d.open);
+  document.querySelectorAll("details.tool").forEach((d) => { d.open = anyClosed; });
+  e.currentTarget.textContent = anyClosed ? "Свернуть выводы" : "Развернуть выводы";
+});
+
+renderSeg();
+(async () => {
+  try {
+    await loadSessions(true);
+    if (state.selected === null && state.sessions.length) await select(state.sessions[0].id);
+  } catch (e) { document.getElementById("status").textContent = "ошибка: " + e.message; }
+})();
+// The archive is polled only while the reader is actually looking at Sessions.
+setInterval(() => { if (state.view === "sessions") refresh(); }, 15000);
+// The chat is a conversation, so it refreshes faster -- and only while open.
+setInterval(() => { if (state.view === "chat") loadChat(); }, 4000);
+</script>
+</body>
+</html>

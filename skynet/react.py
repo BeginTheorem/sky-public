@@ -45,6 +45,10 @@ RUN_PROGRESS_TOOL_LIMIT = 60
 # knowledge), so the runner stays the ReAct owner and the Reactor keeps being the
 # only writer of the owner outbox.
 RunProgressCallback = Callable[[dict[str, Any]], None]
+# Called once at the top of every ReAct step, before the request: the reactor
+# uses it to project the session archive mid-episode, so the WebUI shows the
+# running cycle instead of an empty one until the checkpoint lands.
+StepCallback = Callable[[int], None]
 
 
 # Child process groups registered by tools during the current tool call. A tool
@@ -244,6 +248,7 @@ class ReActRunner:
         *,
         worktree_root: str | os.PathLike[str] | None = None,
         on_progress: RunProgressCallback | None = None,
+        on_step: StepCallback | None = None,
     ) -> None:
         self.provider = provider
         self.store = store
@@ -260,6 +265,7 @@ class ReActRunner:
         # Owner progress emission is opt-in: without a callback the runner is
         # byte-for-byte as before, and the Reactor is the only outbox writer.
         self._on_progress = on_progress
+        self._on_step = on_step
         self._progress_next_at = 0.0
         self._progress_sent = 0
         self._finish_phase = False
@@ -323,6 +329,7 @@ class ReActRunner:
                 delivered_inbox.add(str(observation.get("event_id", "")))
         self._record_envelope_delivery(delivered_inbox, start.run_id)
         for step in range(steps_limit):
+            self._emit_step(step)
             self._deliver_new_inbox(messages, delivered_inbox, start.run_id)
             if model_seconds >= time_limit:
                 status, report, finish_usage = self._finish(messages, start.run_id, reason="time budget")
@@ -1666,6 +1673,20 @@ class ReActRunner:
         event_ids = [str(event.get("event_id", "")) for event in fresh]
         self.store.append_event("inbox_delivered_in_run", {"count": len(event_ids), "event_ids": event_ids}, run_id)
         return event_ids
+
+    def _emit_step(self, step: int) -> None:
+        """Tell the reactor a step is about to run, for live observability.
+
+        Optional and best-effort: without a callback the runner is unchanged, and
+        a broken callback must never take the episode down -- it only drives the
+        WebUI's mid-cycle projection of the running session.
+        """
+        if self._on_step is None:
+            return
+        try:
+            self._on_step(step)
+        except Exception:
+            log.exception("step callback failed; continuing")
 
     def _emit_run_progress(
         self,

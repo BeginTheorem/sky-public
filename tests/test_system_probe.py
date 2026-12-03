@@ -40,7 +40,7 @@ class DefaultServicesTests(unittest.TestCase):
     def test_default_services_is_frozen(self) -> None:
         self.assertEqual(
             default_services(),
-            ["skynet.service", "skynet-telegram.service", "ssh", "systemd-journald", "cron"],
+            ["skynet.service", "skynet-telegram.service", "skynet-webui.service", "ssh", "systemd-journald", "cron"],
         )
 
     def test_default_services_returns_a_fresh_list(self) -> None:

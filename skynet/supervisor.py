@@ -255,7 +255,7 @@ class Supervisor:
             # of memory-change metadata and offered to hold the same obligation
             # for this one. The store is compared against the last checkpoint:
             # a mismatch is reported as a fact -- that it changed, when, and by
-            # how many rows and bytes -- together with the two provenance counts
+            # how many rows and bytes -- together with the provenance counts
             # that separate an in-band write from an outside one. No content is
             # read back out of the log and nothing is repaired here.
             try:

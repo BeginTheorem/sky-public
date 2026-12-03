@@ -145,5 +145,26 @@ class PlannerRecallAuditTests(unittest.TestCase):
             reactor.close()
 
 
+    def test_the_goal_title_keeps_its_budget_without_a_previous_outcome(self) -> None:
+        """The weights travel with their parts, so a missing part cannot shift them.
+
+        Measured 2026-11-29 before the repair: with no ``previous_outcome`` the goal
+        title received the report's 0.15 instead of its own 0.50 and kept 4 of its
+        6 words; with no goals the query fell to 12 terms against a 24-term window.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            reactor = self._reactor(directory)
+            state = reactor.store.state()
+            state.next_plan = {
+                "initial_prompt": "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu",
+                "next": "nu xi omicron pi rho sigma tau upsilon",
+            }
+            goals = [{"title": "arxiv quasiparticle tunnelling spectroscopy calibration procedure annex"}]
+            query = reactor._planner_memory_query(state, goals)
+            for word in ("quasiparticle", "tunnelling", "spectroscopy", "calibration", "procedure", "annex"):
+                self.assertIn(word, query, f"the goal title lost {word!r}: {query}")
+            reactor.close()
+
+
 if __name__ == "__main__":
     unittest.main()

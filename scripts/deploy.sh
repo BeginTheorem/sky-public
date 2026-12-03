@@ -107,12 +107,6 @@ if [[ "$BOOTSTRAP" == true ]]; then
 fi
 remote "set -eu; VIRTUAL_ENV='$REMOTE_DIR/.venv' uv pip install -q -e '$REMOTE_DIR[dev]'"
 
-# okama is not a project dependency any more: it is the `okama` MCP sensor, installed
-# with pipx as the service account (see AGENTS.md, «Рынок»). The uninstall below keeps
-# the project venv free of the old market extra — pip does not remove packages that are
-# merely no longer required.
-remote "set -eu; uv pip uninstall -q --python '$REMOTE_DIR/.venv/bin/python' okama >/dev/null 2>&1 || true"
-
 # --- MCP runtime ------------------------------------------------------------
 if [[ "$BOOTSTRAP" == true ]]; then
     remote "set -eu; bash '$REMOTE_DIR/scripts/install_mcp_runtime.sh'"
@@ -164,7 +158,7 @@ remote "set -eu; install -m 600 \"\$HOME/.skynet-env-upload\" '$REMOTE_DIR/confi
 
 # --- user units -------------------------------------------------------------
 UNIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/skynet-units.XXXXXX")"
-for unit in skynet.service skynet-telegram.service skynet-rollback.service skynet-alert@.service skynet-revive.service skynet-revive.timer; do
+for unit in skynet.service skynet-telegram.service skynet-webui.service skynet-rollback.service skynet-alert@.service skynet-revive.service skynet-revive.timer; do
     sed "s|@ROOT@|$REMOTE_DIR|g" "$ROOT_DIR/deploy/${unit}.in" > "$UNIT_DIR/$unit"
     if grep -q '@ROOT@' "$UNIT_DIR/$unit"; then
         printf 'FATAL: unrendered @ROOT@ placeholder remains in %s\n' "$UNIT_DIR/$unit" >&2
@@ -175,14 +169,14 @@ UNIT_ARCHIVE="$(mktemp "${TMPDIR:-/tmp}/skynet-units.XXXXXX.tar")"
 trap 'rm -f "$RUNTIME_UPLOAD" "$UNIT_ARCHIVE"; [[ -n "$UNIT_DIR" ]] && rm -rf "$UNIT_DIR"; true' EXIT
 tar -cf "$UNIT_ARCHIVE" -C "$UNIT_DIR" .
 scp -q "${SSH_ARGS[@]}" "$UNIT_ARCHIVE" "$REMOTE_USER@$REMOTE_HOST:.skynet-units-upload.tar"
-remote "set -eu; tmp=\$(mktemp -d \"\$HOME/.skynet-units.XXXXXX\"); trap 'rm -rf \"\$tmp\"' EXIT; tar -xf \"\$HOME/.skynet-units-upload.tar\" -C \"\$tmp\"; install -d \"\$HOME/.config/systemd/user\"; install -m 644 \"\$tmp/skynet.service\" \"\$tmp/skynet-telegram.service\" \"\$tmp/skynet-rollback.service\" \"\$tmp/skynet-alert@.service\" \"\$tmp/skynet-revive.service\" \"\$tmp/skynet-revive.timer\" \"\$HOME/.config/systemd/user/\"; rm -f \"\$HOME/.skynet-units-upload.tar\"; $USERCTL daemon-reload; $USERCTL enable skynet.service skynet-telegram.service skynet-revive.timer; $USERCTL reset-failed skynet.service skynet-telegram.service || true"
+remote "set -eu; tmp=\$(mktemp -d \"\$HOME/.skynet-units.XXXXXX\"); trap 'rm -rf \"\$tmp\"' EXIT; tar -xf \"\$HOME/.skynet-units-upload.tar\" -C \"\$tmp\"; install -d \"\$HOME/.config/systemd/user\"; install -m 644 \"\$tmp/skynet.service\" \"\$tmp/skynet-telegram.service\" \"\$tmp/skynet-webui.service\" \"\$tmp/skynet-rollback.service\" \"\$tmp/skynet-alert@.service\" \"\$tmp/skynet-revive.service\" \"\$tmp/skynet-revive.timer\" \"\$HOME/.config/systemd/user/\"; rm -f \"\$HOME/.skynet-units-upload.tar\"; $USERCTL daemon-reload; $USERCTL enable skynet.service skynet-telegram.service skynet-webui.service skynet-revive.timer; $USERCTL reset-failed skynet.service skynet-telegram.service skynet-webui.service || true"
 
 # --- start / restart --------------------------------------------------------
 if [[ "$BOOTSTRAP" == true ]]; then
-    remote "$USERCTL start skynet.service skynet-telegram.service"
+    remote "$USERCTL start skynet.service skynet-telegram.service skynet-webui.service"
 else
-    remote "$USERCTL restart skynet.service skynet-telegram.service" || \
-        remote "$USERCTL start skynet.service skynet-telegram.service"
+    remote "$USERCTL restart skynet.service skynet-telegram.service skynet-webui.service" || \
+        remote "$USERCTL start skynet.service skynet-telegram.service skynet-webui.service"
 fi
 # Arm the revive tick without waiting for a reboot: a start of an already active
 # timer is a no-op, so this is idempotent across repeated deploys.
@@ -196,7 +190,7 @@ remote "$USERCTL start skynet-revive.timer"
 printf 'Deployed %s. State:\n' "$DEPLOYED_COMMIT"
 STATES=""
 for _ in 1 2 3 4 5; do
-    STATES="$(remote "$USERCTL is-active skynet.service skynet-telegram.service" || true)"
+    STATES="$(remote "$USERCTL is-active skynet.service skynet-telegram.service skynet-webui.service" || true)"
     if ! printf '%s\n' "$STATES" | grep -qv '^active$'; then
         break
     fi

@@ -428,7 +428,7 @@ class SystemdUnitsTests(unittest.TestCase):
     ROOT = Path(__file__).resolve().parent.parent
 
     def test_failure_alert_is_wired_and_oneshot(self):
-        for name in ("skynet.service.in", "skynet-telegram.service.in"):
+        for name in ("skynet.service.in", "skynet-telegram.service.in", "skynet-webui.service.in"):
             text = (self.ROOT / "deploy" / name).read_text(encoding="utf-8")
             self.assertIn("OnFailure=skynet-alert@%n.service", text)
         alert = (self.ROOT / "deploy" / "skynet-alert@.service.in").read_text(encoding="utf-8")

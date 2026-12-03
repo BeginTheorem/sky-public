@@ -51,7 +51,7 @@ class HypothesisRefusalNamesTheMissingFieldsTests(unittest.TestCase):
         """The measured defect: `problem` alone, no clue about the rest."""
         with tempfile.TemporaryDirectory() as directory:
             result = _tool(directory).execute(
-                {"files": {"new.txt": "x"}, "hypothesis": {"problem": "the draft is not durable under artifacts/"}},
+                {"files": {"new.txt": "x"}, "hypothesis": {"problem": "the draft is not durable outside the tree"}},
                 idempotency_key="problem-only",
             )
             self.assertFalse(result["ok"])

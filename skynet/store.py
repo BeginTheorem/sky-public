@@ -220,7 +220,8 @@ CREATE TABLE IF NOT EXISTS inbox (
     event_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     payload TEXT NOT NULL,
-    consumed_at TEXT
+    consumed_at TEXT,
+    created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS goals (
     goal_id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,
@@ -439,7 +440,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_lifecycle_stage ON memories(lifecycle_st
 CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope, updated_at DESC);
 """
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 # v15 adds lifecycle_stage (raw/extracted/consolidated/revised) and scope
 # (thread/user/agent/global) columns to memories table for Oracle Agent Memory
 # lifecycle-aware retrieval and scope-aware consolidation (arXiv:2607.13157v1).
@@ -447,7 +448,7 @@ SCHEMA_VERSION = 17
 # complexity_tier, last_session_id, replay_level, last_replay_at) that the
 # attention axis and the spaced-replay scheduler read. ALTER TABLE adds columns
 # with defaults; indexes created in POST_MIGRATION_INDEXES.
-MIGRATION_NAMES = {3: "durable-boundaries", 4: "measured-liveness", 5: "planning-rng", 6: "owner-dialogue", 7: "dead-persistence", 8: "drop-dead-checkpoints", 9: "memory-validity", 10: "idea-archive", 11: "memory-decay-clock", 12: "run-progress", 13: "affect-valence", 14: "retention-age-indexes", 15: "memory-lifecycle-scope", 16: "memory-attention-replay", 17: "run-kinds"}
+MIGRATION_NAMES = {3: "durable-boundaries", 4: "measured-liveness", 5: "planning-rng", 6: "owner-dialogue", 7: "dead-persistence", 8: "drop-dead-checkpoints", 9: "memory-validity", 10: "idea-archive", 11: "memory-decay-clock", 12: "run-progress", 13: "affect-valence", 14: "retention-age-indexes", 15: "memory-lifecycle-scope", 16: "memory-attention-replay", 17: "run-kinds", 18: "inbox-timestamps"}
 
 # `evaluations.run_id` is NOT NULL; metrics snapshots belong to no run, so they
 # share one sentinel instead of inventing a fake run identity.
@@ -479,6 +480,13 @@ OUTBOX_LEASE_SECONDS = 300.0
 # ``SKYNET_TRANSCRIPT_RETENTION_RUNS`` the CLI reads; production callers pass the
 # live setting explicitly so this value only covers direct StateStore use.
 DEFAULT_TRANSCRIPT_RETENTION_RUNS = int(os.getenv("SKYNET_TRANSCRIPT_RETENTION_RUNS", "200"))
+
+# The verdict a run gets when it was still marked ``running`` but no live owner
+# could still finish it. It is deliberately not the provider-failure ledger:
+# ``close_orphan_running_runs`` writes it into ``run_results.failure`` as an
+# empty string, because that column is read verbatim and without a kind filter
+# by the failure metrics.
+ORPHAN_RUN_REPORT = "Run was still marked running with no live owner; closed by the recovery sweep."
 
 # Event kinds that survive every retention window: the post-mortem of a failed
 # experiment is exactly the set of things that went wrong.
@@ -1003,6 +1011,11 @@ class StateStore:
             self.connection.execute("ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'build'")
         if "claimed_at" not in columns:
             self.connection.execute("ALTER TABLE outbox ADD COLUMN claimed_at TEXT")
+        inbox_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(inbox)")}
+        if "created_at" not in inbox_columns:
+            # v18: the WebUI chat interleaves owner and agent messages in time
+            # order, and the inbox carried no timestamp of its own.
+            self.connection.execute("ALTER TABLE inbox ADD COLUMN created_at TEXT")
         reset_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(planner_resets)")}
         if "previous_context" in reset_columns:
             self.connection.execute("ALTER TABLE planner_resets DROP COLUMN previous_context")
@@ -2124,8 +2137,8 @@ class StateStore:
 
     def add_inbox_event(self, event_id: str, kind: str, payload: dict[str, Any]) -> None:
         self.connection.execute(
-            "INSERT OR IGNORE INTO inbox(event_id, kind, payload, consumed_at) VALUES (?, ?, ?, NULL)",
-            (event_id, kind, json.dumps(payload)),
+            "INSERT OR IGNORE INTO inbox(event_id, kind, payload, consumed_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+            (event_id, kind, json.dumps(payload), utc_now()),
         )
 
     def pending_inbox(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -2982,6 +2995,64 @@ class StateStore:
             )
         return retired
 
+    def close_orphan_running_runs(self, *, keep: str | None = None, stale_before: str | None = None) -> list[str]:
+        """Close ``running`` rows that no live owner can still finish.
+
+        Only the episode is tracked in ``state.active_run_id``; a memory or plan
+        pass keeps a run row of its own and is closed by its own
+        ``_close_memory_run``/``_close_plan_run``. When the process dies inside a
+        pass -- a watchdog signal delivered during the provider call, an owner
+        stop, a kill -- nothing closed that row: ``Reactor.recover`` repairs the
+        episode and ``backfill_missing_run_results`` skips ``running`` on
+        purpose. Measured 2026-11-29: the live ledger carried ``07aa87ab``
+        (kind=memory, opened 2026-10-29, 0 steps, 0 events) as ``running`` for a
+        month and no reader could see it; the owner found it by hand.
+
+        The verdict is committed here rather than left to the backfill, so the
+        pass lands with an EMPTY ``failure``: that column is the provider-fault
+        ledger the metrics read with no kind filter, and a backfilled pass would
+        have appeared as the top "provider failure" of the window.
+
+        ``keep`` names a run that is legitimately still open (the episode being
+        recovered). ``stale_before`` bounds the sweep to rows whose heartbeat is
+        older than that instant, so a pass started by *this* process is never
+        closed by a housekeeping tick.
+        """
+        query = "SELECT run_id, kind, steps, usage_tokens FROM runs WHERE status=?"
+        params: list[Any] = [RunStatus.RUNNING.value]
+        if stale_before is not None:
+            query += " AND COALESCE(heartbeat_at, started_at) < ?"
+            params.append(stale_before)
+        rows = self.connection.execute(query + " ORDER BY rowid", params).fetchall()
+        closed: list[str] = []
+        for row in rows:
+            run_id = str(row["run_id"])
+            if keep is not None and run_id == keep:
+                continue
+            existing = self.run_result(run_id)
+            if existing is not None:
+                # The verdict was committed before the process died; mirror the
+                # status it already carries instead of inventing a second verdict.
+                try:
+                    self.finish_run(run_id, RunStatus(str(existing["status"])))
+                except ValueError:
+                    self.finish_run(run_id, RunStatus.INTERRUPTED)
+                closed.append(run_id)
+                continue
+            steps = int(row["steps"] or 0)
+            usage_tokens = int(row["usage_tokens"] or 0)
+            self.commit_run_result(run_id, RunStatus.INTERRUPTED, ORPHAN_RUN_REPORT, steps, usage_tokens, "")
+            self.append_event(
+                "run_interrupted",
+                {"run_id": run_id, "kind": str(row["kind"]), "reason": "orphan_running_row", "steps": steps, "usage_tokens": usage_tokens},
+                run_id,
+            )
+            self.finish_run(run_id, RunStatus.INTERRUPTED)
+            closed.append(run_id)
+        if closed:
+            self.append_event("orphan_runs_closed", {"count": len(closed), "run_ids": closed[:20]})
+        return closed
+
     def backfill_missing_run_results(self) -> int:
         """Give every finished run a durable result row so recovery state is complete.
 
@@ -2990,13 +3061,24 @@ class StateStore:
         """
         with self.transaction():
             rows = self.connection.execute(
-                "SELECT r.run_id, r.status FROM runs r LEFT JOIN run_results rr ON rr.run_id = r.run_id "
+                "SELECT r.run_id, r.status, r.kind FROM runs r LEFT JOIN run_results rr ON rr.run_id = r.run_id "
                 "WHERE rr.run_id IS NULL AND r.status <> 'running'"
             ).fetchall()
             for row in rows:
+                # `run_results.failure` is the fault ledger the provider metrics
+                # read verbatim and with no kind filter
+                # (skynet/metrics.py:provider_failures -> top_failures), and the
+                # memory and plan passes keep it empty by design: a pass is not a
+                # provider strike. Backfilling the label onto a non-build row
+                # would have made an abandoned consolidation pass look like the
+                # window's top provider failure. Measured 2026-11-29: 0 non-build
+                # rows carried a failure, and the orphan `07aa87ab` was one
+                # backfill away from becoming the first. The label stays where it
+                # belongs, on the build rows.
+                failure = "" if str(row["kind"]) != "build" else "missing_result_backfilled"
                 self.connection.execute(
                     "INSERT OR IGNORE INTO run_results(run_id, status, report, steps, usage_tokens, failure, created_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
-                    (row["run_id"], row["status"], "Run ended without a committed result (harness recovery backfill).", "missing_result_backfilled", utc_now()),
+                    (row["run_id"], row["status"], "Run ended without a committed result (harness recovery backfill).", failure, utc_now()),
                 )
         if rows:
             self.append_event("run_results_backfilled", {"count": len(rows)})

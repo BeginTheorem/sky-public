@@ -22,6 +22,12 @@ inspirations/
 config/deploy.env
 NOTES-*.md
 
+
+# Run outputs and findings live outside the repository by the organism's own
+# choice (her home for durable ones, /tmp for scratch): a stray artifacts/
+# directory must never be committed back into the tree.
+artifacts/
+
 # --- Secrets: never commit real values here ---
 # The public tree ships these two as EMPTY templates (key names only).
 # The negation lines below keep them tracked so downloaders can see which

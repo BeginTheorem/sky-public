@@ -120,7 +120,7 @@ class CoreTests(unittest.TestCase):
             self.assertIsNotNone(second_id)
             self.assertNotEqual(second_id, first_id)
             pending = reactor.store.connection.execute(
-                "SELECT COUNT(*) FROM tasks WHERE goal_id=? AND title LIKE 'Measure one concrete fact about the MOEX market%' AND status='pending'",
+                "SELECT COUNT(*) FROM tasks WHERE goal_id=? AND title LIKE 'Find one more door out of this machine%' AND status='pending'",
                 (goal_id,),
             ).fetchone()[0]
             self.assertEqual(pending, 1)
@@ -128,7 +128,7 @@ class CoreTests(unittest.TestCase):
             # template identity so the dedup can fire.
             rows = reactor.store.connection.execute(
                 "SELECT hypothesis_fingerprint, structural_fingerprint FROM tasks "
-                "WHERE goal_id=? AND title LIKE 'Measure one concrete fact about the MOEX market%' ORDER BY created_at",
+                "WHERE goal_id=? AND title LIKE 'Find one more door out of this machine%' ORDER BY created_at",
                 (goal_id,),
             ).fetchall()
             self.assertEqual(len(rows), 2)
@@ -876,7 +876,7 @@ class PlannerFailureVisibilityTests(unittest.TestCase):
             # An EMPTY portfolio is exactly what the bounded diagnostic is for, so
             # the gate below must not have disarmed it.
             self.assertEqual(
-                reactor.store.connection.execute("SELECT COUNT(*) FROM tasks WHERE title LIKE 'Measure one concrete fact about the MOEX market%'").fetchone()[0],
+                reactor.store.connection.execute("SELECT COUNT(*) FROM tasks WHERE title LIKE 'Find one more door out of this machine%'").fetchone()[0],
                 1,
             )
             reactor.close()
@@ -909,7 +909,7 @@ class PlannerFailureVisibilityTests(unittest.TestCase):
             reasons = [row["reason"] for row in reactor.store.connection.execute("SELECT reason FROM planner_decisions").fetchall()]
             self.assertEqual(reasons, ["planner_provider_error"])
             self.assertEqual(
-                reactor.store.connection.execute("SELECT COUNT(*) FROM tasks WHERE title LIKE 'Measure one concrete fact about the MOEX market%'").fetchone()[0],
+                reactor.store.connection.execute("SELECT COUNT(*) FROM tasks WHERE title LIKE 'Find one more door out of this machine%'").fetchone()[0],
                 0,
                 "a planner that never reached a provider has said nothing about the portfolio",
             )

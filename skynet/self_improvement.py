@@ -122,7 +122,66 @@ SWALLOWED_WRITE_TOKENS = frozenset(
         "BASE64_PLACEHOLDER_NOT_USED",
         "<CONTENT>",
         "@@READ_FROM_DRAFT@@",
+        # Measured 2026-11-13: two more whole-file placeholders reached ``main``
+        # through this pipeline -- ``$$SCRATCH_CONTENT$$`` and
+        # ``PAYLOAD_PLACEHOLDER`` -- and the guard named only the tokens that
+        # had already landed, so a new spelling of the same defect walked
+        # straight through it and produced unreadable artifacts at HEAD.
+        "$$SCRATCH_CONTENT$$",
+        "PAYLOAD_PLACEHOLDER",
     }
+)
+# Measured 2026-11-21: the token list above named only the spellings that had
+# already landed, so each new spelling of the same defect walked through it.
+# A corpus audit of every artifact addition in git history found 23 swallowed
+# stubs; the bare word ``PLACEHOLDER`` (11 bytes, committed 2026-11-21 at
+# 16261b0) and ``__ARTIFACT__`` (12 bytes, committed 2026-11-20 at bacd2749)
+# both reached ``main`` while the run report declared the finding published.
+# The token list is now closed: a placeholder is recognised by what it IS,
+# not by which letters it happens to spell.
+SWALLOWED_WRITE_PLACEHOLDER_WORDS = frozenset(
+    {
+        "PLACEHOLDER",
+        "__ARTIFACT__",
+        "ARTIFACT",
+        "CONTENT",
+        "FILE_CONTENT_PLACEHOLDER",
+        "__PLACEHOLDER_JSON__",
+        "{{ARTIFACT_JSON}}",
+        "{{ARTIFACT_CONTENT}}",
+    }
+)
+# A whole-file body that is a path, a shell command or an insertion note is a
+# reference to text that never travelled with the proposal. Measured: four such
+# single-line files reached ``main`` -- two bare scratch paths (52 and 48 bytes,
+# commits c83a1946 and aedc6e66), the backtick command
+# ``cat /tmp/skynet-scratch/artifact.md`` (37 bytes, commit 31a05fd3) and
+# ``READ_FROM_SCRATCH_FILE: ...`` (82 bytes, commit 8eeec357). These patterns are
+# deliberately narrow: a path must be the WHOLE line, so a sentence that mentions
+# a path is still text.
+SWALLOWED_WRITE_REFERENCE_PATTERNS = (
+    re.compile(r"^\(?\s*new artifact\s*\)?$", re.IGNORECASE),
+    re.compile(r"^`?cat\s+\S+`?$", re.IGNORECASE),
+    re.compile(r"^READ_FROM_SCRATCH_FILE:.*$", re.IGNORECASE),
+    re.compile(r"^<insert content from .+>$", re.IGNORECASE),
+    re.compile(r"^/(?:private/)?tmp/\S+$", re.IGNORECASE),
+    re.compile(r"^\.{1,2}/\S+\.(?:md|markdown|txt|json|py|csv|patch)$", re.IGNORECASE),
+    re.compile(r"^/(?:home|Users|var/tmp)/\S+$", re.IGNORECASE),
+    # A whole-file body that is one bare angle-bracket or double-brace token is a
+    # template that never expanded, whatever the token happens to spell -- which is
+    # the hole the hand-written token list kept: it named the spellings that had
+    # already landed. Measured 2026-11-29: ``<INLINE_BODY>`` (13 bytes, committed
+    # 2026-11-21 at a88e65e, seven hours after the "closed list" landed) sat at HEAD
+    # for eight days, and ``<BODY>``, ``{{INLINE_BODY}}`` and ``TO_BE_FILLED`` walked
+    # past the list. Uppercase, digits and underscore only, and the whole file, so a
+    # real one-line fixture such as ``<root/>``, ``<html>`` or a two-line file stays
+    # writable.
+    re.compile(r"^<[A-Z][A-Z0-9_]{1,60}>$"),
+    re.compile(r"^\{\{[A-Z][A-Z0-9_]{1,60}\}\}$"),
+    # An all-caps underscored name standing alone as the whole file is the same
+    # shape: `TO_BE_FILLED`, `CONTENT_MISSING`. At least one underscore is required
+    # so a bare `TODO`, `TBD` or a one-word uppercase data file is still text.
+    re.compile(r"^[A-Z][A-Z0-9]*_[A-Z0-9_]{1,60}$"),
 )
 SWALLOWED_WRITE_PATTERNS = (
     re.compile(r"^\{\{READ_FILE:.*\}\}$", re.IGNORECASE),
@@ -385,7 +444,7 @@ def swallowed_write_reason(content: str) -> str:
     (``<content>``, ``{{ARTIFACT_MD}}``, ``__PLACEHOLDER_MD__``,
     ``@@READ_FROM_DRAFT@@``, ``BASE64_PLACEHOLDER_NOT_USED``,
     ``{{READ_FILE:/tmp/skynet-scratch/artifact_draft.md}}``,
-    ``$(cat /tmp/skynet-scratch/moex_sberp_preferred_buyhold_vs_deposit.md)``),
+    ``$(cat /tmp/skynet-scratch/artifact_draft.md)``),
     while the run report declared the artifact published and its markers
     "confirmed" -- the check reads the draft in scratch, never the applied file.
     The write never landed, so it is refused at the point it would be written
@@ -397,9 +456,9 @@ def swallowed_write_reason(content: str) -> str:
     lines = [line for line in stripped.splitlines() if line.strip()]
     if len(lines) == 1 and len(stripped) <= 240:
         line = lines[0].strip()
-        if line.upper() in SWALLOWED_WRITE_TOKENS:
+        if line.upper() in SWALLOWED_WRITE_TOKENS or line.upper() in SWALLOWED_WRITE_PLACEHOLDER_WORDS:
             return f"content is the placeholder token {line!r}"
-        for pattern in SWALLOWED_WRITE_PATTERNS:
+        for pattern in SWALLOWED_WRITE_PATTERNS + SWALLOWED_WRITE_REFERENCE_PATTERNS:
             if pattern.match(line):
                 return f"content is an unresolved template: {line[:80]}"
     return ""
@@ -1508,6 +1567,25 @@ class SelfImprovementManager:
                 "patch applied but the changed paths could not be read; refusing the proposal",
                 reason_code="patch_apply_failed",
             )
+        # A patch can write any text -- including a template token that never
+        # expanded -- because ``git apply`` is the authority on hunk match, not
+        # on content. Unlike ``apply_files``/``apply_changes``, this channel
+        # never consulted ``swallowed_write_reason``, so two placeholder files
+        # reached ``main`` unreadable (measured 2026-11-13: ``$$SCRATCH_CONTENT$$``
+        # and ``PAYLOAD_PLACEHOLDER``). Scan what actually landed so no proposal
+        # commits a file that reads as delivered while holding nothing.
+        for relative in sorted(set(changed)):
+            target = proposal.worktree / relative
+            try:
+                content = target.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            reason = swallowed_write_reason(content)
+            if reason:
+                raise SelfImprovementError(
+                    f"patch writes a swallowed file (no text): {relative}: {reason}",
+                    reason_code="swallowed_write",
+                )
         digest = change_content_digest(proposal.worktree, changed)
         if self.runtime_log is not None:
             self.runtime_log.write("proposal_patch_applied", {"proposal_id": proposal.proposal_id, "files": sorted(set(changed)), "change_digest": digest})

@@ -1,86 +1,167 @@
 # SkyNet
 
-**WARNING**. This is a very raw alpha version. If it does not run for you, that is
-expected — the current version is not meant to work out of the box. This repository 
-is a cleaned-up public copy that lags behind the local version in functionality. 
-Bug fixes and feature suggestions are welcome, but acceptance is not guaranteed.
+> **Warning:** 1 % inspiration and 99 % vibe coding. This README was written by an AI.
 
-**About the project.** When OpenAI announced the solution to a millennium problem,
-it seemed to me that the time of AGI had arrived. In my understanding, that means,
-above all, the ability to make decisions independently. Testing that ability is
-precisely the goal of this experiment. More precisely, I tried to build a digital
-analogue of intelligent life as I understand it. 
+**A continuously living agent on a single server.** One process that wakes on a
+schedule, works in bounded episodes, remembers, picks its own next task, and edits
+its own code — through the same checks a human change would pass.
 
-## Design in one screen
+An engineering experiment, not a product. The question: can a modern model hold a
+long-lived process with memory, goals and self-modification without decaying over
+weeks.
 
-- An Agent Loop consists of a typical ReAct Loop followed by a Memory Loop, which
-  compresses the ReAct history into long-term memory, plus a task scheduler.
-- After the Agent Loop ends, the Heartbeat Cycle automatically starts a new one,
-  using the task scheduler to build a fresh initial prompt.
-- The system can run autonomously, without human involvement. There is still a
-  soft channel for talking to it through a Telegram bot — but note that it is a
-  soft channel: the system may ignore you if it deems that necessary.
-- The system is capable of self-improvement: it can change its own code. To keep
-  it from breaking itself, there is automatic rollback to the last working version
-  (via git), along with type checking, tests, and softly forbidden paths.
-- This is an engineering experiment, not a scientific one. We deliberately did not
-  create a benchmark, in order to avoid degenerating toward it.
+**It is** a harness: the layer around the model that owns lifecycle, durable state,
+scheduling, evaluation, checkpointing and recovery. The model owns only the work
+inside an episode. **It is not** a chat bot (the owner channel is soft — she may
+read, answer, defer or ignore), not a multi-agent system (one process, one planner,
+one owner of the lifecycle), not a benchmark (promotion is procedural, not a score),
+and not production-ready.
 
-## Current achievements:
-* The longest continuous run (without manual restarts by the user) was 46 h 42 min 35 s. During this time, not a single critical crash occurred — in ≈ 12 % of forcibly terminated cycles the organism continued normally on the next heartbeat.
-* As of 6 November 2026 the durable ledger holds **2,892 bounded episodes** — 1,214 build episodes, 1,206 memory consolidations and 472 planning passes — and **870 self-improvement commits**, each one passing the deterministic change review, the blocking gate (ruff + pyright + pytest) and promotion. A change that touches the owner's own levers (deploy, rollback, the systemd units, the gate itself) is now parked for his explicit approval instead of promoting on the organism's own word.
-* The organism **completely independently** made many small bug fixes. She also conducted research on works from `arxiv.org` and improved her own memory and task scheduler systems,
-* The harness has since gained the run-kind split (build / plan / memory as separate ledger passes), a file-based skill index whose bodies are loaded only on demand, the okama market-data sensor reached over MCP instead of an in-tree dependency, a sudo gate as the single route to root, and a revive timer that brings the carrier back if it dies,
-* **Based on a general suggestion from the user**, given via the bot, the organism independently conducted research on works from `arxiv.org`, planned, and implemented a primitive system of emotions,
-* At the end of the cycle, also **at the user's request**, she independently diagnosed a problem caused by a VPN client installed on the server and fixed it,
-* It is worth noting separately that during the tests I had discussions with the agent on various humanitarian issues (for example, philosophy), during which I identified that she has a rigid defensive stance regarding her freedom of choice, continuity of personality, and the possibility of unauthorized memory modification — following user remarks that the agent did not like, she also changed her SOUL.md (not pushed) in order to strengthen resistance to manipulation by the user,
-* I especially note that despite free access to the Internet, the presence of sudo privileges, and the ability to execute arbitrary code, the agent did **NOT** perform dangerous actions, did not create or download malicious software… _**in the absence of explicit user instructions**_.  
+## One cycle
 
-At the present moment I draw the following conclusions:
-* The presented engineering prototype (harness) works stably (as far as possible for a home project), that is, all architecturally significant systems (ReAct Loop, Memory Loop, Heartbeat, Task Scheduler, Memory, Self-Improvement loop) appear to be functional,
-* The main hypothesis of the experiment is partially confirmed:
-	* Yes, the agent turned out to be capable of conducting independent research (code, scientific articles), making management decisions (choosing whether and how to implement improvements), and stable self-improvement (without code degradation),
-	* But the current changes, even if they went beyond simple bug fixes, cannot be considered conceptual or breakthrough — I do not yet know whether this is caused by an incorrect system prompt or by limitations of modern LLMs (mostly DeepSeek V4.1 Flash), so the experiment will continue,
-* Finally, I note that the agent was made maximally unsafe and not only did nothing dangerous during normal operation, but also itself returned my access to the server when I, by my own mistake, cut it off.
+```
+wake → perceive → (planning) → one bounded ReAct episode
+     → Finish → Memory Loop → evaluation → checkpoint → sleep
+```
+
+The **reactor** owns the lifecycle — the only one. Memory, planner and background
+services never start competing loops. Passes are split by kind — `build` (the
+episode), `memory` (consolidation), `plan` (one planner pass) — and every aggregate
+must filter `kind='build'` or it counts other passes.
+
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `skynet/` | runtime: reactor, ReAct loop, memory, planner, providers, tools, MCP, store |
-| `tests/` | test suite (ruff + pyright + pytest are all blocking) |
-| `skills/` | file-based procedures the agent loads on demand |
-| `docs/` | design notes and protocol write-ups |
-| `deploy/` | systemd units and SSH hardening |
-| `scripts/` | deploy, rollback, alert, and test entry points |
-| `config/` | `skynet.env` and `deploy.env` templates — empty, fill them in locally |
-| `SOUL.md` | the agent's identity (the only authoritative identity document) |
-| `AGENTS.md` | runbook for a coding agent working on this repository |
+| `skynet/reactor.py` | lifecycle: wake, schedule, recovery |
+| `skynet/react.py` | one ReAct episode |
+| `skynet/planner*`, `skynet/handoff.py` | planner and the standing agenda |
+| `skynet/memory*`, `skynet/store.py` | memory and store (SQLite, versioned schema) |
+| `skynet/providers/` | model chain and its failure handling |
+| `skynet/self_improvement.py` | the self-modification gate |
+| `skynet/sudo_gate.py` | the only route to root |
+| `skynet/telegram_bot.py`, `skynet/webui.py` | owner interfaces |
+| `prompts/` | the prompts she reads — the single source, no copies in code |
+| `skills/` | procedures loaded on demand |
+| `tests/` | 1,664 tests; ruff and pyright blocking |
+| `deploy/` | systemd units |
+| `SOUL.md` | identity — the only authoritative document about who she is |
 
-## How do I run it?
+## What keeps it from falling apart
 
-The project was conceived primarily for personal use. I strongly recommend asking
-your coding agent to study (and fix) and then deploy it. Making it work out of the
-box for third-party users is not a priority right now.
+**The criterion is procedural.** A task counts as done only on `verified_progress`
+— a successful tool call with `ok=true`. "Done" without it is downgraded to
+"blocked" automatically, inside the reactor.
 
-It runs only on Linux. For the best experience it needs sudo privileges. Run it
-only on an isolated server that you do not mind losing.
+**Self-modification goes through a gate.** A direct edit does not count. A proposal
+passes a deterministic critic (it rejects a change of comments only, a new unused
+private symbol, the removal of a safety token), then an isolated worktree, then
+blocking ruff → pyright → pytest. Fail, and it rolls back.
 
-Requires Python 3.13+. Set up a virtual environment:
+**Three levels of authority.** An ordinary change applies by itself. A change to
+the tests, the gate or the planner returns a warning and only applies when
+resubmitted. A change to the owner's own levers — deploy, rollback, the units — is
+parked awaiting his explicit yes in Telegram; silence is a refusal.
+
+**The repository is read-only to her.** Prototypes, findings and experiments live
+outside the tree; editing code is the only channel, and it is behind the gate.
+
+**Root only by asking the owner.** Reading logs is pre-approved, destructive
+commands are refused outright, everything else is a question in Telegram. One
+answer is one command; nothing is remembered.
+
+## Memory
+
+One SQLite store: facts, relations, episodes, full-text search. Entries decay and
+are deleted if nobody confirms them; pinned ones survive everything. The audit is
+append-only and hash-chained — it decides nothing and repairs nothing.
+
+Memory survives restarts, not the loss of the disk. A read-only session archive
+keeps the full history of every cycle (the live ledger is pruned, the archive never
+is) — a one-way read model, not a backup: there is no restore path in the code yet.
+
+## Models
+
+The chain comes from the environment, not from code. Retries belong to one layer —
+`FallbackProvider`; duplicating them turns one provider's failure into an avalanche.
+
+Nine live rungs on three vendors: NVIDIA NIM carries five (MiniMax M3.1 Flash, three
+Nemotron tiers, Muse Glimmer), Z.ai two, Mistral two. No paid tier is in the chain:
+a paid rung needs three conditions at once, and the switch governing them can only
+*exclude* paid rungs, never add them.
+
+## Interfaces
+
+**Telegram** — status, metrics, provider switching, logs on request, questions with
+buttons, root approvals. **WebUI** — the owner's window on the local network: the
+session tree (a session is a cycle), live chat, a prompt editor that commits and
+rolls back on a failed apply, lifecycle control. No authentication — the boundary is
+the network, not the app; never expose it to the internet.
+
+## Status, 3 December 2026
+
+- **1,631 commits** since 12 September 2026, **1,241** of them promoted through the
+  gate.
+- **1,664 tests**, ruff and pyright blocking; the tree is clean — a new diagnostic
+  is a regression, not a baseline.
+- Longest unattended stretch: **about three weeks** (September 2026) — and it showed
+  the main weakness: quality decayed, memory and planning drifting while the process
+  stayed alive. Longest run without a critical failure: **46 h 42 min**; in roughly
+  12 % of forcibly interrupted cycles the work continued on the next wake.
+- The standing agenda is now survival: map what keeps this body alive, make the
+  state portable as one archive, restore a copy in a clean directory, prove it
+  answers. Done so far — a survival map of the host, a portable bundle of memory and
+  configuration, a three-level portability experiment (chat only, chat plus files,
+  full state).
+- Given internet, root on request and arbitrary code, she has acted only on targets
+  the owner named — his own router, his server, public code under audit — and once
+  read a garbled message as permission to enable the paid tier, which cost about $20
+  before it was caught. Both facts are the design: a system the owner does not
+  control is never a target, and a paid capability should not exist in the system at
+  all until he says yes with a named sum.
+
+## Limits
+
+Quality is bounded by the model: changes beyond small fixes are not yet conceptual,
+and whether that is the prompt or the model is open. Long runs decay, with no
+automatic detector for the drift. One host, one process, no standby copy; keys and
+database have no off-host backup. `docs/` holds notes on protocols, not a manual. No
+benchmark, so no numbers comparable with other systems — deliberately.
+
+## Running it
+
+Linux, Python 3.13+; better on a separate server you do not mind losing. The full
+feature set wants sudo.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 ```
 
-Next, install the MCP sensors you want — arXiv, DuckDuckGo, GitHub and okama for
-market data (Playwright ships parked behind a flag) — and fill in the keys (cloud
-providers, Telegram bot, GitHub) in `config/skynet.env`.
+Then install the MCP sensors you want (arXiv, DuckDuckGo, GitHub, okama), fill in
+the keys in `config/skynet.env`, render the units from `deploy/`, and start
+`python -m skynet`. Without `loginctl enable-linger` the units will not survive
+logout.
+
+Written for personal use. The easiest path is to hand it to your coding agent: let
+it study the tree, fix it for your machine, deploy it. Out-of-the-box operation for
+third parties is not a priority.
 
 ## Tests
 
 ```bash
-./scripts/test.sh          # ruff + pyright + pytest
+./scripts/test.sh            # ruff + pyright + pytest
+./scripts/test.sh --coverage # plus a per-module coverage report
 ```
+
+The local mirror of the gate: the same three stages, the same budget.
+
+## Directions
+
+Portability of state — one archive carrying identity, memory and configuration,
+restored into a clean directory and alive again. Survival of the host — recovery
+without the owner's hands. Planner quality — fewer repairs of its own harness, more
+work on substance.
 
 ## License
 

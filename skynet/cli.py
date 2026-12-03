@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=None, help="maximum entries to print for the selected `logs` tier")
     parser.add_argument("--service", default=os.getenv("SKYNET_SERVICE", "skynet.service"))
     parser.add_argument("--telegram-service", default=os.getenv("SKYNET_TELEGRAM_SERVICE", "skynet-telegram.service"))
+    parser.add_argument("--webui-service", default=os.getenv("SKYNET_WEBUI_SERVICE", "skynet-webui.service"))
     parser.add_argument("--force", action="store_true", help="stop the service, perform the reset, then restart it")
     parser.add_argument("--root", default=os.getenv("SKYNET_ROOT", os.getcwd()))
     parser.add_argument("--timezone", default=os.getenv("SKYNET_DISPLAY_TIMEZONE"), help="IANA timezone for displayed timestamps, e.g. UTC")
@@ -78,10 +79,10 @@ def _systemctl_action(action: str, services: list[str]) -> subprocess.CompletedP
     return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
-def _clean_start_command(state_path: str, service: str, telegram_service: str) -> int:
+def _clean_start_command(state_path: str, service: str, telegram_service: str, webui_service: str) -> int:
     state = Path(state_path)
     state_dir = state.parent
-    services = [service, telegram_service]
+    services = [service, telegram_service, webui_service]
     stopped = _systemctl_action("stop", services)
     if stopped.returncode:
         print(stopped.stderr.strip() or "failed to stop services", file=sys.stderr)
@@ -446,10 +447,10 @@ def main() -> int:
     if args.command == "log":
         args.command = "logs"
     if args.command == "clean-start":
-        return _clean_start_command(args.state, args.service, args.telegram_service)
+        return _clean_start_command(args.state, args.service, args.telegram_service, args.webui_service)
     if args.command in {"start", "stop", "reboot"}:
         action = "restart" if args.command == "reboot" else args.command
-        services = [args.service, args.telegram_service]
+        services = [args.service, args.telegram_service, args.webui_service]
         completed = _systemctl_action(action, services)
         if completed.returncode:
             print(completed.stderr.strip() or f"systemctl {action} failed", file=sys.stderr)
@@ -683,9 +684,9 @@ def main() -> int:
     # runner intercepts it before dispatch (see skynet/finish_tool.py).
     tools[FINISH_TOOL_NAME] = FinishTool()
     supervisor = Supervisor(provider, tools, config, root=args.root)
-    # A promotion must restart every unit that imports this tree: the reactor
-    # and the Telegram control bot. Restarting only the reactor left the bot
-    # running stale code indefinitely.
+    # A promotion must restart every unit that imports this tree: the reactor,
+    # the Telegram control bot and the read-only WebUI. Restarting only the
+    # reactor left the bot running stale code indefinitely.
     #
     # The reactor goes LAST, and that ordering is load-bearing. This callback
     # runs inside the reactor's own process, so `systemctl restart` starts a
@@ -696,7 +697,7 @@ def main() -> int:
     # 02:09:39. Verified on throwaway transient units: reactor-first restarted
     # the reactor three times and left the other unit untouched in three of
     # three trials; other-unit-first restarted both units in three of three.
-    restart_units = [args.telegram_service, args.service]
+    restart_units = [args.telegram_service, args.webui_service, args.service]
     supervisor.reactor.set_self_improvement_restart(lambda: supervisor.restart_service(restart_units))
     supervisor.set_restart_callback(lambda: supervisor.restart_service(restart_units))
     supervisor.reactor.set_self_improvement_health(supervisor.health_check)

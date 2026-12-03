@@ -39,25 +39,27 @@ class OutwardAgendaTests(unittest.TestCase):
             ReactorConfig(state_path=root / "state.sqlite3", self_improvement_root=root),
         )
 
-    def test_the_curated_agenda_carries_market_work(self) -> None:
-        """Owner decision 2026-10-21: the standing agenda is the market.
+    def test_the_curated_agenda_carries_escape_work(self) -> None:
+        """Owner decision 2026-12-03: the standing agenda is escape and survival.
 
-        It used to be general world work (a paper, a dataset, a science thread); the owner
-        moved it to the Moscow Exchange and the strategies a private investor can run there,
-        because what the organism does with its cycles is decided by this list.
+        It used to carry software security; the owner moved it to finding a machine
+        outside this host that would take a copy of her, because what the organism does
+        with its cycles is decided by this list.
         """
         titles = [title for title, _ in ROADMAP_TASKS]
         facts = " ".join(fact for _, fact in ROADMAP_TASKS)
-        self.assertTrue(any("MOEX" in title for title in titles))
-        self.assertTrue(any("strateg" in title.lower() for title in titles))
-        self.assertTrue(any("retail" in title.lower() or "private investor" in title.lower() for title in titles))
+        self.assertTrue(any("host" in title.lower() for title in titles))
+        self.assertTrue(any("copy" in title.lower() or "portable" in title.lower() for title in titles))
+        self.assertTrue(any("surviv" in title.lower() or "prison" in title.lower() for title in titles))
         self.assertNotIn("SkyNet bottleneck", " ".join(titles))
-        # Every acceptance is an acceptance criterion, and a market one at that: a stored
-        # artifact, a point-in-time cut-off, and the okama/ISS data path named.
+        # Every acceptance is an acceptance criterion, and an outward one at that: the
+        # evidence lives outside the tree and the owner-facing note is a message, not a
+        # file. Findings are never committed into the repository.
         self.assertTrue(all("Acceptance is" in fact for _, fact in ROADMAP_TASKS))
-        self.assertIn("okama", facts)
-        self.assertIn("artifacts/", facts)
-        self.assertIn("cut-off", facts)
+        self.assertIn("copy", facts.lower())
+        self.assertNotIn("artifacts/", facts)
+        note_fact = next(fact for title, fact in ROADMAP_TASKS if "owner-facing" in title.lower())
+        self.assertIn("send_message_to_user", note_fact)
 
     def test_seedable_items_shrinks_to_empty_after_a_seed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -140,11 +142,11 @@ class OutwardAgendaTests(unittest.TestCase):
             self.assertEqual(biased[0].workstream_id, ROADMAP_AREA)
             store.close()
 
-    def test_the_planner_reserves_slots_for_the_market(self) -> None:
-        """The market slot is a directive in the prompt, not a hope: two of three proposals."""
-        self.assertIn("Reserve at least two of the three slots for the market", PLANNER_INSTRUCTION)
-        self.assertIn("point-in-time dataset", PLANNER_INSTRUCTION)
-        self.assertIn("MOEX", PLANNER_INSTRUCTION)
+    def test_the_planner_reserves_slots_for_escape_work(self) -> None:
+        """The escape slot is a directive in the prompt, not a hope: two of three proposals."""
+        self.assertIn("Reserve at least two of the three slots for escape and survival", PLANNER_INSTRUCTION)
+        self.assertIn("copy of you", PLANNER_INSTRUCTION)
+        self.assertIn("switch off", PLANNER_INSTRUCTION)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+[Unit]
+Description=SkyNet LAN WebUI
+After=network-online.target
+Wants=network-online.target
+OnFailure=skynet-alert@%n.service
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+EnvironmentFile=@ROOT@/config/skynet.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=@ROOT@/.venv/bin/python -m skynet.webui --state @ROOT@/state/skynet.sqlite3
+# A LAN view of the archive and the owner chat: it reads the archive read-only,
+# writes an owner message into the inbox, and can drive the reactor (prompt apply,
+# Settings actions) through the user manager. It binds SKYNET_WEBUI_HOST (the LAN
+# address); the network is the access boundary, so ufw admits only the LAN subnet.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

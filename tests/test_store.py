@@ -215,7 +215,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = StateStore(Path(directory) / "state.sqlite3")
             row = store.connection.execute("SELECT version, name FROM schema_migrations ORDER BY version DESC").fetchone()
-            self.assertEqual((row[0], row[1]), (17, "run-kinds"))
+            self.assertEqual((row[0], row[1]), (18, "inbox-timestamps"))
             store.close()
 
     def test_schema_v4_upgrade_adds_alerts_area_and_pinned(self) -> None:
@@ -245,7 +245,7 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(upgraded.connection.execute("SELECT area FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0], "general")
             self.assertEqual(upgraded.connection.execute("SELECT content FROM memories").fetchone()[0], "legacy memory")
             versions = [row[0] for row in upgraded.connection.execute("SELECT version FROM schema_migrations ORDER BY version")]
-            self.assertEqual(versions[-1], 17)
+            self.assertEqual(versions[-1], 18)
             self.assertIn("kind", {row["name"] for row in upgraded.connection.execute("PRAGMA table_info(runs)")})
             self.assertIn("valence", {row["name"] for row in upgraded.connection.execute("PRAGMA table_info(affect_state)")})
             # v11 names the decay clock: the column must exist after an upgrade

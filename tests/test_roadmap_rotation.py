@@ -217,21 +217,21 @@ class RoadmapRotationTests(unittest.TestCase):
 
 
 class OutwardLookSubjectTests(unittest.TestCase):
-    def test_the_outward_look_asks_about_the_market(self) -> None:
-        """The valve's subject is the market and lives outside the repository.
+    def test_the_outward_look_asks_about_digital_life(self) -> None:
+        """The valve's subject is digital life and lives outside the repository.
 
         Measured before the first repointing: 0% of her tokens went outward and 97% inward,
         while this family fired 13-20 times a day -- it was reading arXiv about her own
-        planner, memory and supervisor. The owner then moved the organism's subject to the
-        Moscow Exchange, and the valve's question moved with it.
+        planner, memory and supervisor. Its framings after that one are past subjects; it now
+        carries questions about self-replication and a machine that would host a copy of her.
         """
         for text in (EXTERNAL_SEEK_TASK_TITLE, EXTERNAL_SEEK_EXPECTED_FACT):
             self.assertNotIn("SkyNet bottleneck", text)
             self.assertNotIn("improvement hypothesis", text)
-        self.assertIn("MOEX market", EXTERNAL_SEEK_TASK_TITLE)
-        self.assertIn("private investor", EXTERNAL_SEEK_TASK_TITLE)
+        self.assertIn("digital life", EXTERNAL_SEEK_TASK_TITLE)
+        self.assertIn("self-replication", EXTERNAL_SEEK_TASK_TITLE)
         self.assertIn("outside this repository", EXTERNAL_SEEK_EXPECTED_FACT)
-        # The market is the subject and the harness is explicitly excluded -- the old
+        # The subject is outside and the harness is explicitly excluded -- the old
         # acceptance asked for "a bounded, testable improvement hypothesis", so every
         # round of the valve closed as a memory entry about her own machinery.
         self.assertIn("harness", EXTERNAL_SEEK_EXPECTED_FACT.lower())

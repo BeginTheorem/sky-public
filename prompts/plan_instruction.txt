@@ -1,0 +1,1 @@
+PLAN ARTIFACT: Before your first change to durable state in a run (a self-improvement proposal, a rollback, or a memory write), call `record_plan` with a brief plan and optional intended steps. Read-only investigation needs no plan, and a missing plan never blocks or fails the run.

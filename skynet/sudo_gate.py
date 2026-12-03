@@ -81,7 +81,6 @@ DEFAULT_DENY_GLOBS: tuple[str, ...] = (
     "*--rotate*",
     "*journalctl*--flush*",
     "*rm -rf /*",
-    "*rm -rf /*",
     "*mkfs*",
     "*dd *of=/dev/*",
     "*shutdown*",
@@ -101,6 +100,15 @@ DEFAULT_DENY_GLOBS: tuple[str, ...] = (
 # Shell metacharacters turn an allowlisted prefix into an arbitrary command, so a command
 # carrying any of them is never auto-approved: it goes to the owner instead.
 _METACHARACTERS = re.compile(r"[;&|<>`$\n]")
+
+# A token that walks back up or expands a home directory leaves the directory an allowlist
+# pattern named, so the pre-approval would buy a read of anything on the box. Measured
+# 2026-11-29: `cat /var/log/../../etc/shadow` matched `cat /var/log/*` and would have run as
+# root without the owner ever being asked; the same shape reaches `/etc/shadow` through
+# ``grep x /var/log/../../../etc/shadow``. The allowlist is about log files, so a token that
+# climbs out of one is refused before the patterns are consulted -- and refusing here only
+# routes the command to the owner's approval, it never blocks it.
+_TRAVERSAL_TOKENS = re.compile(r"(?:^|[\s/=])(?:\.\.|~)(?:[\s/$]|$)")
 
 _APPROVED_ANSWERS = frozenset(
     {
@@ -174,6 +182,8 @@ def deny_glob_match(command: str, globs: tuple[str, ...]) -> str | None:
 def is_log_read(command: str, allowlist: tuple[str, ...]) -> bool:
     """True when the command is a pre-approved log read, metacharacters included in the check."""
     if _METACHARACTERS.search(command):
+        return False
+    if _TRAVERSAL_TOKENS.search(command):
         return False
     return any(fnmatch.fnmatchcase(command, pattern) for pattern in allowlist)
 

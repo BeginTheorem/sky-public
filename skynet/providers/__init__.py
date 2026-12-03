@@ -27,6 +27,13 @@ PROVIDER_ALIASES: dict[str, str] = {
     "open_router": "openrouter_deepseek",
     "openrouter_glm": "openrouter_glm",
     "open_router_glm": "openrouter_glm",
+    # The free rung on the same openrouter endpoint (2026-11-30). A separate name
+    # again, for the same reason: the ladder cools down by rung, and a 429 on the
+    # free model must not bench the paid ones behind it.
+    "particle_free": "particle_free",
+    "particle": "particle_free",
+    "particle_1": "particle_free",
+    "particle_1_free": "particle_free",
     "nvidia_deepseek": "nvidia_deepseek",
     # The owner's rotation names the four NIM rungs by model: deepseek, super,
     # ultra, lightning (2026-10-17, when NVIDIA moved the lineup to
@@ -54,6 +61,17 @@ PROVIDER_ALIASES: dict[str, str] = {
     "nvidia_nemotron_nano": "nvidia_nano",
     "nemotron_nano": "nvidia_nano",
     "nemotron_3_nano": "nvidia_nano",
+    # The minimax rung (2026-11-11): the only non-Nemotron family on the NIM
+    # endpoint that answers for this account at all (of 84 catalogue ids, six
+    # answer; fourteen are HTTP 404 "not found for account"). Probed with this
+    # chain's own key and provider class before it was wired: 5/5 answers, zero
+    # 429 in a five-ping burst, correct on a finance-arithmetic prompt -- but
+    # 20-33 s per call against ultra's 6.6 s, so it leads the chain for its
+    # quota, not for its speed.
+    "minimax_m31_flash": "minimax_m31_flash",
+    "minimax": "minimax_m31_flash",
+    "minimax_flash": "minimax_m31_flash",
+    "minimax_m3_1_flash": "minimax_m31_flash",
     "ollama_gemma": "ollama_gemma",
     "ollama": "ollama_gemma",
     "ollama_cloud": "ollama_gemma",
@@ -215,6 +233,28 @@ def build_provider() -> FallbackProvider:
                     top_p=0.95,
                     proxy_url=os.getenv("NEMOTRON_NANO_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
                 ))
+        elif name == "minimax_m31_flash":
+            key = os.getenv("NVIDIA_API_KEY", "")
+            if _provider_enabled("minimax_m31_flash", True) and key:
+                providers.append(OpenAICompatibleProvider(
+                    name="minimax_m31_flash",
+                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+                    api_key=key,
+                    # A different vendor family on the same NIM endpoint, so its
+                    # quota is its own: measured 2026-11-11 with this chain's key,
+                    # 5/5 answers and zero 429 in a five-ping burst while
+                    # ``nvidia_ultra`` carried 7226 429s in the ledger. It is the
+                    # only NIM rung here whose quota is not the squeezed one, which
+                    # is why the owner put it at the head of the ladder. It is
+                    # slow (20-33 s against ultra's 6.6 s on the same prompt), so
+                    # the per-rung budget is generous rather than tight.
+                    model=os.getenv("MINIMAX_MODEL", "minimaxai/minimax-m3.1-flash"),
+                    timeout_seconds=float(os.getenv("MINIMAX_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "300"))),
+                    max_output_tokens=int(os.getenv("MINIMAX_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
+                    temperature=1.0,
+                    top_p=0.95,
+                    proxy_url=os.getenv("MINIMAX_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
+                ))
         elif name == "zai_glm47_flash":
             key = os.getenv("ZAI_API_KEY", "")
             if _provider_enabled("zai_glm47_flash", True) and key:
@@ -305,7 +345,7 @@ def build_provider() -> FallbackProvider:
                     name="openrouter_deepseek",
                     base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
                     api_key=key,
-                    model=os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash"),
+                    model=os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
                     timeout_seconds=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "30")),
                     max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
                     retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
@@ -328,6 +368,31 @@ def build_provider() -> FallbackProvider:
                     api_key=key,
                     model=os.getenv("OPENROUTER_GLM_MODEL", "z-ai/glm-5.3-flash"),
                     timeout_seconds=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "30")),
+                    max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
+                    retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
+                    chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
+                    stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
+                ))
+        elif name == "particle_free":
+            # The free rung, same endpoint, and the top of the owner's ladder
+            # (2026-11-30). Probed against this chain's own key before it was
+            # wired: 6/6 answers at 1.2 s median (0.75-2.15 s), a 15-call burst
+            # with zero 429 at an advertised 500/min, SSE streaming that arrives
+            # as reasoning deltas then content, and a correct tool call
+            # (``read {"path": "/etc/hostname"}``) completed in a second turn.
+            # It is a reasoning model, so reasoning is spent from the same
+            # ``max_tokens`` budget: at 64 tokens the content came back empty with
+            # ``finish_reason=length``, which is why the naming call's 1024 is the
+            # floor this rung is safe for. Free is a price, not a class: it keeps
+            # the free context ceiling unless an operator raises it.
+            key = os.getenv("OPENROUTER_API_KEY", "")
+            if _provider_enabled("particle_free", True) and key:
+                providers.append(OpenRouterProvider(
+                    name="particle_free",
+                    base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+                    api_key=key,
+                    model=os.getenv("PARTICLE_MODEL", "particle-ai/particle-1:free"),
+                    timeout_seconds=float(os.getenv("PARTICLE_TIMEOUT_SECONDS", "30")),
                     max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
                     retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
                     chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
@@ -410,15 +475,22 @@ _ENABLE_FLAGS: dict[str, tuple[str, ...]] = {
     "nvidia_super": ("NEMOTRON_SUPER_ENABLED", "NEMOTRON_ENABLED", "NVIDIA_ENABLED"),
     "nvidia_lightning": ("NEMOTRON_LIGHTNING_ENABLED", "NVIDIA_ENABLED"),
     "nvidia_nano": ("NEMOTRON_NANO_ENABLED", "NVIDIA_ENABLED"),
+    "minimax_m31_flash": ("MINIMAX_ENABLED", "NVIDIA_ENABLED"),
     "openrouter_deepseek": ("OPENROUTER_ENABLED",),
     # The backup rung gets its own canonical flag ahead of the shared one, so a
     # model the key does not carry can be parked without benching the primary on
-    # the same endpoint. Measured 2026-10-16: openrouter's catalog holds exactly
-    # one model (`deepseek/deepseek-v4.1-flash`), and a request for
-    # `z-ai/glm-5.3-flash` answers HTTP 403, which classifies as `auth` and
-    # `fallback._is_fatal` treats as chain-fatal -- an active mis-keyed rung would
-    # kill every call instead of costing one attempt.
+    # the same endpoint. A request for a model the key lacks answers HTTP 403,
+    # which classifies as `auth` and `fallback._is_fatal` treats as chain-fatal --
+    # an active mis-keyed rung would kill every call instead of costing one
+    # attempt. Measured on the live key 2026-12-03: the catalog carries
+    # `deepseek/deepseek-v4.1-flash-1017` and `z-ai/glm-5.3-flash`, while the
+    # plain `deepseek/deepseek-v4.1-flash` answers 403 (the owner swapped the
+    # primary slug for the cheaper variant).
     "openrouter_glm": ("OPENROUTER_GLM_ENABLED", "OPENROUTER_ENABLED"),
+    # Free, so it has its own switch ahead of the shared key gate: a model the key
+    # does not carry must be parkable with one flag. It is deliberately NOT in
+    # ``PAID_PROVIDER_NAMES`` -- money-boost is off the question for a $0 rung.
+    "particle_free": ("PARTICLE_ENABLED", "OPENROUTER_ENABLED"),
     "zai_glm47_flash": ("ZAI_ENABLED",),
     "zai_glm45_flash": ("ZAI_ENABLED",),
     "mistral_leanstral": ("MISTRAL_ENABLED",),
@@ -457,7 +529,7 @@ def _zai_extra_body() -> dict[str, object]:
 # in place, not deleted -- disabling is an environment decision
 # (`*_ENABLED=false`, a different `SKYNET_PROVIDER_CHAIN`) so they can be
 # re-enabled without a code change.
-DEFAULT_CHAIN = "openrouter_deepseek,openrouter_glm,nvidia_deepseek,nvidia_super,nvidia_ultra,nvidia_lightning,zai_glm47_flash,zai_glm45_flash,mistral_leanstral,mistral_codestral,muse_glimmer,ollama_gemma"
+DEFAULT_CHAIN = "particle_free,minimax_m31_flash,openrouter_deepseek,openrouter_glm,nvidia_deepseek,nvidia_super,nvidia_ultra,nvidia_lightning,zai_glm47_flash,zai_glm45_flash,mistral_leanstral,mistral_codestral,muse_glimmer,ollama_gemma"
 
 # Providers that are only active while money-boost is on: the paid openrouter
 # rungs. The backup-model rung is gated exactly like the primary one.

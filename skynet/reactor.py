@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from threading import Lock, current_thread, main_thread
 from typing import Any
 from uuid import uuid4
 
-from . import metrics
+from . import metrics, prompts
 from .autonomous_planner import AutonomousPlanner
 from .checkpoints import CheckpointError, CheckpointManager
 from .dialogue import AcknowledgeInboxTool, AskUserTool, ReadInboxTool, SendMessageToUserTool
@@ -48,6 +49,8 @@ from .providers.fallback import is_chain_dead_terminal, is_chain_fatal, is_chain
 from .react import ReActConfig, ReActRunner
 from .rollback import RollbackRequestTool
 from .self_improvement import SelfImprovementManager, SelfImprovementTool
+from .session_archive import configured_archive_path, project_session_archive
+from .session_title import naming_enabled, propose_session_title
 from .skills import SkillTool, index_block
 from .store import StateStore
 from .sudo_gate import SudoExecTool
@@ -59,7 +62,6 @@ log = logging.getLogger("skynet.reactor")
 SOUL_BLOCK_MARKER = "\n\n[SKYNET SOUL BEGIN]\n"
 SENSES_BLOCK_MARKER = "\n\n[SKYNET SENSES BEGIN]\n"
 SKILLS_BLOCK_MARKER = "\n\n[SKYNET SKILLS BEGIN]\n"
-WORKSPACE_BLOCK_MARKER = "\n\n[SKYNET WORKSPACE BEGIN]\n"
 
 
 def run_logs_to_telegram_enabled() -> bool:
@@ -116,7 +118,7 @@ def mcp_senses_line(tools: Mapping[str, Tool]) -> str:
     )
 
 
-REACT_LOOP_ROLE_SUFFIX = "You are the bounded Agent Run. The harness owns lifecycle and durable state."
+REACT_LOOP_ROLE_SUFFIX = prompts.load_text("react_loop_role_suffix")
 
 # A1-lite plan artifact: the model records a brief plan before its first durable
 # change, and the next cycle's StartEnvelope carries it. This is instrumentation,
@@ -197,12 +199,7 @@ def _is_scratch_path(path: str) -> bool:
     scratch = str(_scratch_root()).rstrip("/")
     return path == scratch or path.startswith((scratch + "/", "/tmp/"))
 
-PLAN_INSTRUCTION = (
-    "\n\nPLAN ARTIFACT: Before your first change to durable state in a run (a "
-    "self-improvement proposal, a rollback, or a memory write), call `record_plan` "
-    "with a brief plan and optional intended steps. Read-only investigation needs "
-    "no plan, and a missing plan never blocks or fails the run."
-)
+PLAN_INSTRUCTION = prompts.load_text("plan_instruction")
 
 HEALTHY_LIFECYCLES = frozenset({
     LifecycleState.BOOT, LifecycleState.RECOVER, LifecycleState.PLAN, LifecycleState.SLEEP,
@@ -291,38 +288,36 @@ class WatchdogTimeout(BaseException):
     by the Reactor lifecycle boundary.
     """
 
-BOOTSTRAP_GOAL_TITLE = "Improve SkyNet's ability to understand, validate, and improve itself."
+BOOTSTRAP_GOAL_TITLE = prompts.load_text("bootstrap_goal")
 
-BOOTSTRAP_TASK_TITLE = "Choose one concrete market question about the Moscow Exchange, or one retail strategy a private investor can run on it. Establish a measurable hypothesis, read the data it needs, and either record a verified number or a justified blocker. Do not repeat a question the ledger already carries."
-FALLBACK_TASK_TITLE = "Measure one concrete fact about the MOEX market or a retail strategy on it, and record one verified number or a justified blocker."
+BOOTSTRAP_TASK_TITLE = prompts.load_text("bootstrap_task")
+FALLBACK_TASK_TITLE = prompts.load_text("fallback_task")
 
 # The plan pass's own reason when it could not reach a provider at all. The
 # fallback task below must not be manufactured for it: a planner that could not
 # CALL the model has said nothing about the portfolio, and the work it would
 # invent then dies on the same dead chain (see ``_run_had_provider_failure``).
 PLANNER_PROVIDER_ERROR = "planner_provider_error"
-FALLBACK_EXPECTED_FACT = "A focused measurement establishes one verified market number or a justified blocker"
-# The outward look asks a question about the MARKET. It has been repointed twice and both moves
-# were the same lesson. Until 2026-10-21 it asked for "a concrete SkyNet bottleneck", so every
-# round the valve fired -- 3, 10, 20, 13 creations a day across four days, each completed inside
-# the hour -- sent a model to arXiv to read about its own planner, memory and supervisor: the
-# source was external and the subject was not. Measured with the attention instrument: outward 0%
-# of tokens, inward 97%, and the three largest sinks in the window were that one family. It then
-# asked about "the world", and the owner's next word moved it again: her standing subject is the
-# Moscow Exchange and the strategies a private investor can actually run there. A valve is only as
-# outward as its question. The title is what the fingerprints are derived from, so each framing is
-# its own family and the earlier instances stay in the ledger as the rounds of the earlier ones.
-EXTERNAL_SEEK_TASK_TITLE = (
-    "Take one question about the MOEX market, or about a strategy a private investor can run on it, "
-    "to an external source (a paper, a report, or the open web), and record a cited, bounded finding."
-)
-EXTERNAL_SEEK_EXPECTED_FACT = (
-    "One durable finding about the market or about retail strategy whose subject is outside this repository: "
-    "it names a resolvable external source (arXiv id, DOI, report or page URL), says what that source reports, "
-    "and leaves the finding itself behind as a file under artifacts/ alongside the memory entry that carries "
-    "the citation. A finding about the harness does not count, and neither does an uncited summary; or the "
-    "search is recorded as yielding nothing applicable, with the queries used."
-)
+
+# The live projection cadence: the running cycle's session is mirrored into the
+# archive while the episode executes, throttled to this interval so a projection
+# that re-upserts the small tables never runs on every ReAct step.
+ARCHIVE_STEP_INTERVAL_SECONDS = 15.0
+FALLBACK_EXPECTED_FACT = prompts.load_text("fallback_expected_fact")
+# The outward look asks a question about SOFTWARE SECURITY. It has been repointed three times
+# and each move taught the same lesson: a valve is only as outward as its question. Until
+# 2026-10-21 it asked for "a concrete SkyNet bottleneck", so every round the valve fired --
+# 3, 10, 20, 13 creations a day across four days, each completed inside the hour -- sent a
+# model to arXiv to read about its own planner, memory and supervisor: the source was
+# external and the subject was not. Measured with the attention instrument: outward 0% of
+# tokens, inward 97%. The framings after that one are past subjects; owner decision
+# 2026-11-27 made the standing subject software security -- real defects in
+# software he may lawfully test, which is public code, published advisories and his own gear,
+# and never a system he does not control. The title is what the fingerprints are derived
+# from, so each framing is its own family and the earlier instances stay in the ledger as
+# the rounds of the earlier ones.
+EXTERNAL_SEEK_TASK_TITLE = prompts.load_text("external_seek_task")
+EXTERNAL_SEEK_EXPECTED_FACT = prompts.load_text("external_seek_expected_fact")
 # Stable fingerprints for the two generic templates. The display title still
 # carries a generation suffix, but the fingerprint must not: a churning
 # fingerprint is why the same diagnostic could be recreated without limit.
@@ -417,6 +412,13 @@ class ReactorConfig:
     self_improvement_root: Path | str | None = None
     watchdog_timeout_seconds: float = 1800.0
     transcript_retention_runs: int = 200
+    # The WebUI reads a separate, append-only read-model of the session history
+    # (``state/sessions.sqlite3``): the live store is bounded, so a run's
+    # transcript is pruned once it leaves the run-count window and the event log
+    # is trimmed to a day. The reactor -- the single lifecycle owner -- projects
+    # the session-relevant rows there every cycle. ``SKYNET_SESSION_ARCHIVE``
+    # overrides the path; an empty or off value disables the projection.
+    session_archive_path: Path | str | None = None
     task_giveup_failures: int = 3
     restart_failure_limit: int = 3
     reboot_window_max_age_seconds: float = 86_400.0
@@ -627,6 +629,7 @@ class Reactor:
             ),
             worktree_root=improvement_root,
             on_progress=self._enqueue_run_progress,
+            on_step=self._project_session_archive_per_step,
         )
         # One budget for the pass, shared by the loop and by the run row that bookkeeps
         # it. The token figure is derived from what the loop actually enforces (its three
@@ -692,15 +695,16 @@ class Reactor:
         # Set by every planning pass: the episode's `decision_record` names the plan
         # run it consumed, so the two runs are linked without a second query.
         self._last_plan_run_id: str | None = None
+        # Monotonic clock of the last mid-episode archive projection, so the
+        # per-step hook stays cheap (see ``_project_session_archive_per_step``).
+        self._last_archive_projection = 0.0
         self._self_improvement_restart: Any = None
         self._stop_event: Any = None
         self._run_lock = Lock()
         # The run root (``--root``/``SKYNET_ROOT``) is where the harness actually
         # lives; in an installed wheel ``Path(__file__).parent.parent`` is
-        # ``site-packages`` and would misreport the workspace to the model.
+        # ``site-packages``, so skills and SOUL must resolve against the run root.
         runtime_root = Path(self.config.self_improvement_root) if self.config.self_improvement_root else Path.cwd()
-        if WORKSPACE_BLOCK_MARKER not in self.config.system_prompt:
-            self.config.system_prompt += f"{WORKSPACE_BLOCK_MARKER}WORKSPACE: {runtime_root}\n[SKYNET WORKSPACE END]"
         if SENSES_BLOCK_MARKER not in self.config.system_prompt:
             senses = mcp_senses_line(self.runner.tools) or "SENSES: none configured"
             self.config.system_prompt += SENSES_BLOCK_MARKER + senses + "\n[SKYNET SENSES END]"
@@ -971,6 +975,9 @@ class Reactor:
             if memory_context:
                 start.observations.append({"kind": "memory_context", "query": memory_query, "items": memory_context})
             run = RunRecord(start.run_id, 1, RunStatus.RUNNING, utc_now(), self.config.budget)
+            # Name the cycle before the run opens: one bounded request, recorded
+            # right after ``run_started`` so the WebUI reads a session title.
+            session_title = self._name_session(start, selected_work)
             deferred_restart: dict[str, Any] = {}
             with self.store.transaction():
                 self.store.transition(state, LifecycleState.START, run_id=start.run_id, reason="run selected")
@@ -981,6 +988,8 @@ class Reactor:
                 if selected_attempt_task and selected_attempt_task.get("task_id"):
                     self.store.increment_task_attempts(str(selected_attempt_task["task_id"]))
                 self.store.append_event("run_started", start.as_dict(), start.run_id)
+                if session_title:
+                    self.store.append_event("session_named", {"title": session_title}, start.run_id)
                 self.store.append_event(
                     "decision_record",
                     {
@@ -2631,11 +2640,84 @@ class Reactor:
         per-cycle too: a broken planner contract must not degrade silently for a
         day, and its durable alert dedup window is the rate limit.
         """
+        self._project_session_archive()
         if self.config.metrics_snapshot_enabled:
             self._record_daily_metrics()
+        self._close_orphan_runs()
         self._reconcile_pending_captures()
         self._run_maintenance()
         self._check_judge_health()
+
+    def _session_archive_path(self) -> Path | None:
+        """Resolve where the session read-model lives, or ``None`` when off."""
+        configured = os.getenv("SKYNET_SESSION_ARCHIVE")
+        value = configured if configured is not None else self.config.session_archive_path
+        if value is None:
+            return Path(self.config.state_path).with_name("sessions.sqlite3")
+        return configured_archive_path(str(value), None)
+
+    def _project_session_archive(self, *, append_only: bool = False) -> None:
+        """Mirror this cycle's session rows into the append-only read-model.
+
+        The live store prunes a run's transcript once it leaves the run-count
+        window and trims the event log to a day; the WebUI needs the whole
+        monologue. The projection is incremental and idempotent, and a failure
+        here is recorded and swallowed -- a read-model only the owner reads must
+        never break the cycle. A projection that adds a run row announces the new
+        session once; the per-cycle row churn stays out of the event log.
+        """
+        path = self._session_archive_path()
+        if path is None:
+            return
+        try:
+            counts = project_session_archive(self.store, path, append_only=append_only)
+        except Exception as exc:
+            log.warning("session archive projection failed: %s", exc, exc_info=True)
+            self._record_maintenance_failure("session_archive_projection", exc)
+            return
+        if counts.get("new_runs", 0) > 0:
+            self.store.append_event("session_archived", {"new_runs": counts["new_runs"]})
+
+    def _project_session_archive_per_step(self, _step: int = 0) -> None:
+        """Project the archive during an episode, so the live session fills in.
+
+        The per-cycle projection runs at the checkpoint, so the *running* cycle's
+        session stayed empty in the WebUI for its whole life. This hook rides the
+        ReAct step callback; it is throttled because the projection re-upserts the
+        small tables and a step arrives every few seconds. Best-effort -- a
+        read-model must never break a run -- so it delegates to the same
+        failure-swallowing projection.
+        """
+        now = time.monotonic()
+        if now - self._last_archive_projection < ARCHIVE_STEP_INTERVAL_SECONDS:
+            return
+        self._last_archive_projection = now
+        self._project_session_archive(append_only=True)
+
+    def _close_orphan_runs(self) -> None:
+        """Close pass rows a dead process left ``running``, every cycle.
+
+        Startup recovery (``Reactor.recover``) repairs a process that died
+        between cycles; this one covers the same fault *inside* a long-lived
+        process, where the watchdog signal closes the episode but leaves the
+        memory or plan pass row open for the rest of the process's life.
+
+        The bound is the watchdog window doubled: a pass whose heartbeat is
+        older than that is one the watchdog itself would have killed, while a
+        pass genuinely in flight can never be reached here (both call sites run
+        when no pass of this cycle is open). A failure is logged and the cycle
+        continues: a bookkeeping repair must never take work down.
+        """
+        window = max(3600.0, 2.0 * float(self.config.watchdog_timeout_seconds))
+        stale_before = (utc_datetime_now() - timedelta(seconds=window)).isoformat().replace("+00:00", "Z")
+        try:
+            state = self.store.state()
+            closed = self.store.close_orphan_running_runs(keep=state.active_run_id, stale_before=stale_before)
+        except Exception as exc:
+            log.warning("orphan running-row sweep failed: %s", exc, exc_info=True)
+            return
+        if closed:
+            log.warning("closed %d orphan running row(s): %s", len(closed), closed[:10])
 
     def _record_daily_metrics(self) -> None:
         """Persist one reproducible snapshot per UTC day into evaluations."""
@@ -3736,6 +3818,16 @@ class Reactor:
                         "classification": classification,
                     },
                 }
+            # A pass that died with the process is nobody's active run: only the
+            # episode is tracked in ``state.active_run_id`` (see
+            # ``_open_memory_run``), so a memory or plan row killed by a watchdog
+            # signal, an owner stop or a kill used to stay ``running`` forever.
+            # Measured 2026-11-29: ``07aa87ab`` (kind=memory, opened 2026-10-29,
+            # 0 steps, 0 events) sat ``running`` for a month and no reader could
+            # see it. ``keep`` protects the episode repaired just above.
+            closed = self.store.close_orphan_running_runs(keep=state.active_run_id)
+            if closed:
+                log.warning("closed %d orphan running row(s) at recovery: %s", len(closed), closed[:10])
             state.active_run_id = None
             self.store.transition(state, LifecycleState.RECOVER, run_id=state.active_run_id, reason="process restart recovery")
 
@@ -3808,16 +3900,30 @@ class Reactor:
         next_plan = state.next_plan if isinstance(state.next_plan, dict) else {}
         previous = next_plan.get("previous_outcome")
         parts: list[str] = []
+        # The weight travels with its part instead of living in a positional list:
+        # `report_text` and `goal_title` are only appended when they exist, so a
+        # fixed `[0.15, 0.15, 0.10, 0.10, 0.50]` shifted every later weight onto
+        # the wrong part and left the goal title with the report's 0.15 (measured
+        # 2026-11-29: with no `previous_outcome` the goal title kept 4 of its 6
+        # words and the query carried 16 terms instead of 21; with no goals it
+        # carried 12 of the 24-term window). The weights are the importance of
+        # the part, so they are written where the part is written.
+        weights: list[float] = []
         if isinstance(previous, dict):
             report_text = str(previous.get("report") or previous.get("summary") or "")
             parts.append(report_text)
+            weights.append(0.15)
         initial_prompt = str(next_plan.get("initial_prompt", ""))
         parts.append(initial_prompt)
+        weights.append(0.15)
         parts.append(str(next_plan.get("next", "")))
+        weights.append(0.10)
         parts.append("autonomous planning")
+        weights.append(0.10)
         if goals:
             goal_title = str(goals[0].get("title", ""))
             parts.append(goal_title)
+            weights.append(0.50)
         else:
             goal_title = ""
 
@@ -3837,8 +3943,11 @@ class Reactor:
                 term_counts.append(0)
 
         # Dynamic term budget adjustment: allocate based on importance weights
-        # Weights: goal_title (0.50), initial_prompt (0.15), report_text (0.15), next (0.10), autonomous planning (0.10)
-        fixed_weights = [0.15, 0.15, 0.10, 0.10, 0.50]  # report, initial_prompt, next, autonomous planning, goal_title
+        # (goal_title 0.50, initial_prompt 0.15, report_text 0.15, next 0.10,
+        # autonomous planning 0.10). The weights were carried with their parts
+        # above; this only blends them with how much each part overlaps the
+        # context.
+        allocated_weights = list(weights)
         if total_terms > 0:
             # Compute relevance scores for each part (overlap with context)
             context_terms_set = set(MemoryStore._normalize_terms(context)) if context else set()
@@ -3855,32 +3964,24 @@ class Reactor:
                 relevance_weights = [score / total_relevance for score in relevance_scores]
                 # Blend fixed weights (70%) with relevance weights (30%) to preserve constant phrases
                 blend_factor = 0.3
-                weights = [(1 - blend_factor) * fw + blend_factor * rw
-                           for fw, rw in zip(fixed_weights, relevance_weights, strict=False)]
-            else:
-                weights = fixed_weights
-        else:
-            weights = fixed_weights   # though we won't use them in the loop because we have the total_terms==0 branch
+                # `strict=True` is the invariant the old positional list broke: one
+                # importance for one part, always the same count.
+                allocated_weights = [
+                    (1 - blend_factor) * fw + blend_factor * rw
+                    for fw, rw in zip(weights, relevance_weights, strict=True)
+                ]
 
         capped_parts = []
-        for i, (part, count) in enumerate(zip(parts, term_counts, strict=False)):
+        for i, (part, count) in enumerate(zip(parts, term_counts, strict=True)):
             if count == 0:
+                # A part with no terms contributes nothing; `_cap_terms` needs no
+                # fallback for it, and `total_terms` cannot be 0 here for a part
+                # that has one.
                 capped_parts.append("")
-            elif total_terms == 0:
-                # Fallback to original behavior if no terms found
-                if i == 0 or i == 1:  # report_text or initial_prompt
-                    capped_parts.append(Reactor._cap_terms(part, 6, context))
-                elif i == 2:  # next
-                    capped_parts.append(Reactor._cap_terms(part, 4, context))
-                elif i == 3:  # autonomous planning
-                    capped_parts.append(Reactor._cap_terms(part, 2, context))
-                elif i == 4:  # goal title
-                    capped_parts.append(Reactor._cap_terms(part, 6, context))
-            else:
-                # Dynamic allocation based on blended weights with minimum of 1 term
-                weight = weights[i] if i < len(weights) else 0.10   # safety
-                allocated = max(1, round(weight * _MAX_QUERY_TERMS))
-                capped_parts.append(Reactor._cap_terms(part, allocated, context))
+                continue
+            weight = allocated_weights[i] if i < len(allocated_weights) else 0.10
+            allocated = max(1, round(weight * _MAX_QUERY_TERMS))
+            capped_parts.append(Reactor._cap_terms(part, allocated, context))
 
         return Reactor._join_query_parts(capped_parts)
 
@@ -3926,6 +4027,18 @@ class Reactor:
 
     def close(self) -> None:
         self.store.close()
+
+    def _name_session(self, start: StartEnvelope, selected_work: dict[str, Any] | None) -> str | None:
+        """One bounded request for a short cycle name, or ``None`` when naming is off.
+
+        The request is best-effort (see ``skynet.session_title``): a dead chain, a
+        timeout or an unreadable reply all yield the intention title, which the
+        view falls back to, so a cycle is never delayed past the request's own
+        deadline by naming it.
+        """
+        if not naming_enabled():
+            return None
+        return propose_session_title(self.provider, start.intention, selected_work)
 
     @staticmethod
     def _intention(selected_work: dict[str, Any] | None, next_plan: dict[str, Any]) -> dict[str, Any]:

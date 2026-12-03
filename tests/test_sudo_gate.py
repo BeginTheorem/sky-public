@@ -98,6 +98,17 @@ def test_allowlist_cannot_smuggle_a_second_command() -> None:
         assert not is_log_read(normalise_command(command), DEFAULT_LOG_ALLOWLIST), command
 
 
+def test_allowlist_cannot_walk_out_of_the_path_it_names() -> None:
+    for command in (
+        "cat /var/log/../../etc/shadow",
+        "grep x /var/log/../../../etc/shadow",
+        "ls -la /var/log/../root",
+        "tail -c 100 /var/log/../../etc/shadow",
+        "cat ~/.ssh/id_ed25519",
+    ):
+        assert not is_log_read(normalise_command(command), DEFAULT_LOG_ALLOWLIST), command
+
+
 def test_floor_globs_beat_the_allowlist_and_any_approval() -> None:
     for command in (
         "journalctl --vacuum-time=1d",

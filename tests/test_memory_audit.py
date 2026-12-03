@@ -20,6 +20,7 @@ from skynet.memory_audit import (
     checkpoint_memory_audit,
     memory_audit_continuity_report,
     memory_digest,
+    provenance_counts,
     verify_chain,
 )
 from skynet.models import RunStatus
@@ -185,12 +186,36 @@ class MemoryAuditTests(unittest.TestCase):
             self.assertEqual(report["rows_delta"], 1)
             self.assertEqual(report["unattributed_rows"], 1)
             self.assertEqual(report["pseudo_run_rows"], 1)
+            # The one pseudo row is the in-tree synthetic id, and it is named as
+            # such: `pseudo_run_rows - synthetic_run_rows` is what no in-tree path
+            # explains, and here that difference is zero.
+            self.assertEqual(report["synthetic_run_rows"], 1)
             self.assertNotEqual(report["digest"], report["checkpoint_digest"])
             self.assertNotIn("injected from outside", json.dumps(report))
             store.close()
 
+    def test_an_invented_run_id_is_not_counted_as_a_synthetic_one(self) -> None:
+        """The subset has to be the known shapes, or the observable is unusable.
+
+        ``handoff-<generation>`` (the roadmap seed) and ``owner_dialogue:<id>``
+        (an owner answer consolidated after the asking run is gone) are written by
+        in-tree code with no run of their own; anything else that does not resolve
+        has no in-tree explanation. Measured 2026-11-29 on the live store: 27
+        pseudo rows, all 27 of them synthetic, so the permanent floor is real and
+        a reader needs it subtracted before treating the count as a signal.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            store = self._store(directory)
+            self._seed(store, "canonical fact", source_run="handoff-1946")
+            self._seed(store, "owner answer", source_run="owner_dialogue:ask-deadbeef")
+            self._seed(store, "invented run", source_run="6f28e36a-not-a-run")
+            counts = provenance_counts(store.connection)
+            self.assertEqual(counts["pseudo_run_rows"], 3)
+            self.assertEqual(counts["synthetic_run_rows"], 2)
+            store.close()
+
     def test_durable_log_line_carries_the_count_that_names_an_outside_write(self) -> None:
-        # The module promises that the two provenance counts let a reader of the
+        # The module promises that the provenance counts let a reader of the
         # log separate an in-band write from an outside one. They were computed
         # only in the live report, so the durable line showed *that* the store
         # changed but never *what kind* of change it was: the attribution died

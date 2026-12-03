@@ -132,7 +132,7 @@ class UnitWiringTests(unittest.TestCase):
     def test_deploy_ships_and_enables_the_timer(self) -> None:
         text = DEPLOY.read_text(encoding="utf-8")
         self.assertIn("skynet-revive.service skynet-revive.timer", text)
-        self.assertIn("enable skynet.service skynet-telegram.service skynet-revive.timer", text)
+        self.assertIn("enable skynet.service skynet-telegram.service skynet-webui.service skynet-revive.timer", text)
 
     def test_carrier_unit_the_revive_oneshot_starts_is_skynet(self) -> None:
         self.assertEqual(revive.CARRIER_UNIT, "skynet.service")

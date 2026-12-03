@@ -1091,8 +1091,9 @@ class ProviderTests(unittest.TestCase):
         model: a key whose catalog carries only the primary answers HTTP 403 for
         the backup, and 403 classifies as ``auth`` -- which ``fallback._is_fatal``
         treats as chain-fatal. So the backup needs a flag of its own, ahead of the
-        shared one (measured 2026-10-16: openrouter lists exactly
-        ``deepseek/deepseek-v4.1-flash``).
+        shared one (measured 2026-12-03 on the live key: the catalog carries
+        ``deepseek/deepseek-v4.1-flash-1017`` and ``z-ai/glm-5.3-flash``, while the
+        plain ``deepseek/deepseek-v4.1-flash`` answers 403).
         """
         from skynet.providers import active_chain_names
 
@@ -1290,8 +1291,8 @@ class ProviderTests(unittest.TestCase):
 
         self.assertEqual(
             DEFAULT_CHAIN,
-            "openrouter_deepseek,openrouter_glm,nvidia_deepseek,nvidia_super,"
-            "nvidia_ultra,nvidia_lightning,"
+            "particle_free,minimax_m31_flash,openrouter_deepseek,openrouter_glm,nvidia_deepseek,"
+            "nvidia_super,nvidia_ultra,nvidia_lightning,"
             "zai_glm47_flash,zai_glm45_flash,mistral_leanstral,"
             "mistral_codestral,muse_glimmer,ollama_gemma",
         )
@@ -1711,6 +1712,17 @@ class ProviderTests(unittest.TestCase):
             "SKYNET_PROVIDER_CHAIN": "nvidia_ultra",
             "NVIDIA_API_KEY": "test-key",
             "NEMOTRON_ULTRA_ENABLED": "true",
+            # The ladder knobs are pinned here because the deployed environment
+            # carries the owner's newer three-strike scheme, which this test
+            # (written against the 2026-09-27 four-strike numbers) does not
+            # assert. Patching them keeps the test hermetic instead of letting
+            # the ambient environment decide what it measures.
+            "SKYNET_PROVIDER_ATTEMPTS_PER_PROVIDER": "4",
+            "SKYNET_PROVIDER_ATTEMPT_WAITS": "5,10,15",
+            "SKYNET_PROVIDER_BLOCK_SECONDS": "300",
+            "SKYNET_PROVIDER_DEAD_PASSES": "3",
+            "SKYNET_PROVIDER_STREAM_IDLE": "120",
+            "SKYNET_PROVIDER_ATTEMPT_TIMEOUT": "900",
         }
         with patch.dict(os.environ, env, clear=False):
             provider = cast(Any, build_provider())

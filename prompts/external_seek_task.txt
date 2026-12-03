@@ -1,0 +1,1 @@
+Take one question about digital life -- self-replication, durable execution, checkpoint and restore, portable identity, a machine that hosts another mind -- to an external source (a paper, a repository, a page), and record a cited, bounded finding.

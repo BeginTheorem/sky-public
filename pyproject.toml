@@ -14,11 +14,9 @@ dependencies = ["pysocks>=1.7", "playwright>=1.50,<2", "psutil>=5.9"]
 [project.scripts]
 skynet = "skynet.cli:main"
 skynet-telegram = "skynet.telegram_bot:main"
+skynet-webui = "skynet.webui:main"
 
 [project.optional-dependencies]
-# okama is deliberately NOT an extra here either: market work reaches the `okama` MCP
-# sensor (pipx-installed, outside this repository), so the harness runtime does not
-# carry pandas/numpy/scipy/statsmodels/matplotlib and no module in this tree imports it.
 # The self-improvement gate runs these; pyright is pinned to the version the
 # editor's language server uses so a proposal cannot pass the gate and fail the
 # editor (or the reverse). mypy is deliberately absent: pyright is the single
@@ -42,6 +40,8 @@ include = ["skynet*"]
 # finds its identity document: reactor.load_soul_text falls back to this packaged
 # copy when no run-root or checkout SOUL.md is present.
 skynet = ["SOUL.md"]
+# The read-only WebUI ships as one self-contained HTML file.
+"skynet.webui_assets" = ["*.html"]
 
 [tool.pyright]
 venvPath = "."

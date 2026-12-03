@@ -26,6 +26,7 @@ import psutil
 DEFAULT_SERVICES = [
     "skynet.service",
     "skynet-telegram.service",
+    "skynet-webui.service",
     "ssh",
     "systemd-journald",
     "cron",

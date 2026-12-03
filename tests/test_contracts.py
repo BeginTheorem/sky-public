@@ -259,8 +259,9 @@ class CoreTests(unittest.TestCase):
             "ask_user", "send_message_to_user", "request_rollback",
         ):
             self.assertIn(name, SYSTEM)
-        # One anti-loop fragment, shared by all three phases.
-        for prompt in (SYSTEM, SYSTEM_REACT, SYSTEM_MEMORY):
+        # One anti-loop fragment, shared by the two phase prompts -- not the SYSTEM brief.
+        self.assertNotIn(ANTI_LOOP_PROTOCOL, SYSTEM)
+        for prompt in (SYSTEM_REACT, SYSTEM_MEMORY):
             self.assertIn(ANTI_LOOP_PROTOCOL, prompt)
     def test_integer_schema_rejects_string(self) -> None:
         from skynet.model_contracts import validate_shape
