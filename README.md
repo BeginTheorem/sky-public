@@ -119,8 +119,8 @@ the network, not the app; never expose it to the internet.
 Quality is bounded by the model: changes beyond small fixes are not yet conceptual,
 and whether that is the prompt or the model is open. Long runs decay, with no
 automatic detector for the drift. One host, one process, no standby copy; keys and
-database have no off-host backup. `docs/` holds notes on protocols, not a manual. No
-benchmark, so no numbers comparable with other systems — deliberately.
+database have no off-host backup. No benchmark, so no numbers comparable with other
+systems — deliberately.
 
 ## Running it
 

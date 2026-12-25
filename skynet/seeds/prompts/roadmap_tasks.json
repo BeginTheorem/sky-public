@@ -9,7 +9,7 @@
   },
   {
     "title": "Map the runtime policy matrix and close one untested bypass",
-    "expected_fact": "One audited matrix of the policy rules in skynet/core/policy.py as exercised by skynet/tests/test_policy_matrix.py, with at least one concrete gap fixed or covered by a new assertion, and the result recorded in docs/operations.md. Acceptance is the failing case before the fix, the passing test after it, and the documented rule."
+    "expected_fact": "One audited matrix of the policy rules in skynet/core/policy.py as exercised by skynet/tests/test_policy_matrix.py, with at least one concrete gap fixed or covered by a new assertion, and the result recorded in AGENTS.md. Acceptance is the failing case before the fix, the passing test after it, and the documented rule."
   },
   {
     "title": "Audit session archive projection for idempotent replay",

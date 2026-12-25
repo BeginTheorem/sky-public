@@ -415,3 +415,165 @@ result`). Внешнего бенчмарка нет намеренно: кри�
   (deploy/sync/alert, вне git); клиенты разложены по папкам: `skynet/clients/telegram/` (`bot.py`, `ui.py`, `outbox.py`, `status_card.py`, `alert.sh`, `external_probe.py`) и `skynet/clients/webui/` (`app.py`, `session_view.py`, `assets/`), общее — `skynet/clients/common/`; `skynet/core/` — выживание и gate
   (включая rollback-скрипты). Выходы прогонов и находки — вне репозитория
   (home для долговечного, `/tmp` для мусорного); места она выбирает сама.
+
+## Framework layer
+
+SkyNet is a durable autonomous-agent harness. The framework layer exposes the
+parts an integrator needs without importing the reactor implementation.
+
+### Contracts (`skynet/contracts.py`)
+
+- `Tool` — `name`, `capability_kind` (`read`/`write`), `schema`, `execute(arguments, idempotency_key)`.
+- `LLMProvider` — `complete(messages, *, max_tokens, tools=()) -> ModelTurn`.
+- `ToolSpec` — a registered tool plus its source (`builtin`, `mcp`, `extension`).
+- `Storage` — re-export of `skynet.core.storage.Storage`.
+
+### Registry and bootstrap
+
+```python
+from skynet.config import Settings
+from skynet.bootstrap import build_tools
+from skynet.core.registry import ToolRegistry
+
+settings = Settings.from_env()          # reactor config + policy + extensions dir
+settings.validate()                     # ConfigurationError names every bad field
+tools, collisions = build_tools(
+    mcp_tools,                          # name -> Tool from SKYNET_MCP_<NAME>_COMMAND
+    extensions_dir=str(settings.extensions_dir) if settings.extensions_dir else None,
+    settings=settings,
+)
+```
+
+`ToolRegistry` rejects silent collisions (same name needs `override=True`),
+validates `capability_kind`, and selects tools by capability/family
+(`registry.select(capability="read")`). `build_tools` order is builtins → MCP
+(renamed `mcp_<name>` on collision) → extensions → meta tools
+(`describe_tool`, `invoke_tool`, `finish`).
+
+### Extensions
+
+`SKYNET_EXTENSIONS_DIR/*.py` each expose `register(ctx)`. `ctx` is
+`ExtensionContext(tools=ToolRegistry, settings=Settings)`. A module without
+`register`, a plugin that raises, or a tool that tries to shadow a builtin is
+logged and skipped; capability validation still applies.
+
+### Provider specs
+
+`skynet/providers/specs.py` holds the declarative `ProviderSpec` table
+(`enable_flags`, `default_enabled`, `paid`). `skynet/providers/__init__.py`
+derives `_ENABLE_FLAGS`, `_DEFAULT_ENABLED` and `PAID_PROVIDER_NAMES` from it.
+
+### Storage and events
+
+`skynet/core/storage.py` defines narrow `Protocol`s (`EventStore`, `RunStore`,
+`OutboxStore`, `QuestionStore`, `EffectStore`, `MemoryStoreProtocol`) and the
+composite `Storage`. `StateStore` satisfies all of them; repositories live in
+`skynet/core/{store,effect_store,question_store}.py`.
+
+`skynet/core/event_bus.py` is an in-process publish/subscribe over the durable
+event log:
+
+```python
+from skynet.core.event_bus import EventBus
+from skynet.core.store import StateStore
+
+bus = EventBus()
+stop = bus.subscribe("proposal_validated", lambda kind, payload: print(kind, payload))
+store = StateStore("state/skynet.sqlite3", event_bus=bus)
+store.append_event("proposal_validated", {"proposal_id": "p1"})
+stop()
+```
+
+A failing subscriber is logged and isolated; the durable `event_log` remains
+the source of truth.
+
+### Model-facing structured calls
+
+`skynet/core/structured_call.py` is the one bounded parse-then-re-ask loop
+(`MAX_MODEL_REASKS`) shared by Finish repair, the Memory Loop and the
+autonomous planner. Phases supply their provider call, parser and hooks
+(reconnaissance rounds, custom correction wording, events).
+
+## Operations notes
+
+### Verification
+
+`./devtools/test.sh` runs `skynet.core.verify`: selfcheck → compileall →
+import-smoke → ruff → pyright → pytest (≈45 s, ~520 tests). The SI gate runs
+the same stages inside a proposal worktree.
+
+### Configuration
+
+`Settings.from_env()` builds the reactor config, policy and extensions dir.
+`settings.validate()` runs in `cli.main` before any store or tool opens and
+returns exit code 2 listing every invalid field (budget, timeouts, limits,
+[0,1] weights, state path). See `skynet/config.py` for the field lists.
+
+### State backups and restore
+
+Housekeeping writes one verified online backup per day
+(`backup_state(..., keep=N)` uses the sqlite3 backup API, checks
+`PRAGMA integrity_check`, swaps atomically, keeps the newest copies).
+
+- Directory: `<state dir>/backups/skynet-YYYYMMDDTHHMMSSZ.sqlite3`
+- Disable: `SKYNET_STATE_BACKUP=0`
+- Retention: `SKYNET_STATE_BACKUP_KEEP` (default 7)
+- Marker: `backups/last-backup.json` (a failed day retries next cycle)
+- Failure: logged and durable `state_backup_failed` event
+
+Restore (with the reactor stopped):
+
+```python
+from skynet.core.state_backup import restore_state
+restore_state("state/backups/skynet-...sqlite3", "state/skynet.sqlite3")
+```
+
+`restore_state` verifies the backup, requires the `agent_state` table, and
+removes stale `-wal`/`-shm` sidecars before replacing the live database.
+
+### Layout migration (~/.skynet → repo/state)
+
+The pre-layout checkout stored durable state in `~/.skynet/{state,skills,worktrees}`
+and tracked `prompts/`, `SOUL.md` and `skills/` inside the repository. The current
+layout keeps everything under the checkout and gitignores it. Moving the state is a
+separate explicit step — `deploy.sh` overwrites `config/skynet.env` with the local
+(relative-path) copy and restarts the units immediately, so a bare redeploy would
+start an empty database.
+
+1. `devtools/migrate_state.sh` — dry run: prints the detected old paths on the
+   host and the plan; changes nothing. Check that the local `SKYNET_STATE`,
+   `SKYNET_SKILLS_DIR` etc. are repo-relative (a warning is printed otherwise).
+2. `devtools/migrate_state.sh --apply` — stop units → tar backup
+   `~/.skynet-backup-<ts>.tar.gz` → stage `prompts/`, `SOUL.md`, `skills/` in
+   `~/.skynet/migration-runtime` and clean the tracked copies so the push applies
+   → copy the state dir into `state/` and skills into `skills/` → sqlite
+   `integrity_check`. `~/.skynet` is kept untouched as a cold copy.
+3. `devtools/deploy.sh` — push, editable install, unit re-render, env upload,
+   restart; restores the staged runtime matter into the gitignored paths,
+   re-runs the revive oneshot (`skynet-revive.service`) and prints `skynet health`
+   and `skynet status` as post-deploy smoke.
+4. Verify by hand: `systemctl --user is-active` on all three units, `skynet health`
+   reports the migrated row counts, Telegram `/status` answers, the WebUI archive
+   shows the old sessions.
+5. Rollback: stop the units, restore `config/skynet.env` from the tar backup (the
+   `~/.skynet/*` paths), start the units from the previous checkout (still
+   intact). The migrated data in `state/` can stay; nothing is deleted.
+
+### Health and observability
+
+- `event_log` is the durable truth; `runtime.jsonl`/`verbose.jsonl`/
+  `system-probe.jsonl` are bounded JSONL rings (`skynet/core/jsonl_ring.py`).
+- `system-probe` snapshot includes batched `systemctl list-units` services;
+  probe lines are redacted (`skynet/core/redaction.py`).
+- WebUI `/api/health` reports archive readability and session count.
+- Judge health (`skynet/core/judge_health.py`) escalates planner degradation
+  and all-rejected streaks as owner alerts.
+
+### Clients
+
+- Telegram: long-poll loop only accepts updates; a worker thread runs commands
+  in arrival order with its own StateStore connection, per-request proxy
+  routing (`skynet/core/proxy.py`) and a durable update_id ring
+  (`state/telegram-seen.json`).
+- WebUI: LAN-only read model + chat; body cap 1 MiB, prompts batch validation,
+  one apply at a time, narrow writer for answers.
