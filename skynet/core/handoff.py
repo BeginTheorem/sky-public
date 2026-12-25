@@ -57,14 +57,13 @@ _LIVE_TASK_STATUSES = ("pending", "running")
 # self-describing; the fact is its acceptance criterion, so a task cannot be
 # closed on a report alone.
 #
-# The agenda is SOFTWARE SECURITY. Owner decision, 2026-11-27: she hunts real defects
-# in software he may lawfully test -- public open-source code, published advisories and
-# his own gear. Every acceptance below names its target at a commit and
+# The agenda is loaded from the runtime seed prompt; each entry carries its own
+# expected fact. Every acceptance below names its target at a commit and
 # is verified by a reproduction (a stored result plus the one command that rebuilds
-# it), because a security claim is the easiest kind to fool yourself with: the failure
-# modes are a finding that never reproduced, a version range taken from the advisory
-# instead of the code, and a "not vulnerable" verdict with no check behind it, and one
-# entry below is the audit of exactly those.
+# it), because a finding is the easiest kind of claim to fool yourself with: the
+# failure modes are a finding that never reproduced, a version range taken from a
+# report instead of the code, and a "no issue" verdict with no check behind it, and
+# one entry below is the audit of exactly those.
 ROADMAP_TASKS: tuple[tuple[str, str], ...] = prompts.load("roadmap_tasks")
 
 CANONICAL_MEMORIES: tuple[str, ...] = prompts.load("canonical_memories")

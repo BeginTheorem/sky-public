@@ -314,18 +314,13 @@ PLANNER_PROVIDER_ERROR = "planner_provider_error"
 # that re-upserts the small tables never runs on every ReAct step.
 ARCHIVE_STEP_INTERVAL_SECONDS = 15.0
 FALLBACK_EXPECTED_FACT = prompts.load_text("fallback_expected_fact")
-# The outward look asks a question about SOFTWARE SECURITY. It has been repointed three times
-# and each move taught the same lesson: a valve is only as outward as its question. Until
-# 2026-10-21 it asked for "a concrete SkyNet bottleneck", so every round the valve fired --
-# 3, 10, 20, 13 creations a day across four days, each completed inside the hour -- sent a
-# model to arXiv to read about its own planner, memory and supervisor: the source was
-# external and the subject was not. Measured with the attention instrument: outward 0% of
-# tokens, inward 97%. The framings after that one are past subjects; owner decision
-# 2026-11-27 made the standing subject software security -- real defects in
-# software he may lawfully test, which is public code, published advisories and his own gear,
-# and never a system he does not control. The title is what the fingerprints are derived
-# from, so each framing is its own family and the earlier instances stay in the ledger as
-# the rounds of the earlier ones.
+# The outward look takes one question about durable autonomous agents to an external
+# source and records a cited, bounded finding. A valve is only as outward as its
+# question: asking about the system's own planner, memory or supervisor sends the model
+# to external sources for an inward subject, so the title names the standing subject
+# instead. The title is what the fingerprints are derived from, so each framing is its
+# own family and the earlier instances stay in the ledger as the rounds of the earlier
+# ones.
 EXTERNAL_SEEK_TASK_TITLE = prompts.load_text("external_seek_task")
 EXTERNAL_SEEK_EXPECTED_FACT = prompts.load_text("external_seek_expected_fact")
 # Stable fingerprints for the two generic templates. The display title still
