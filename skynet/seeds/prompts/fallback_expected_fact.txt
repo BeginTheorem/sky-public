@@ -1,0 +1,1 @@
+One propose_self_improvement call carrying exact old/new strings and repository or ledger evidence, its gate/semantic-review verdict, or a short ledger-backed explanation of why no defect was reproducible in the scoped module.

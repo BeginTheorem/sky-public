@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 
 class ProviderError(RuntimeError):
     def __init__(
@@ -13,6 +15,7 @@ class ProviderError(RuntimeError):
         model: str = "",
         http_status: int | None = None,
         cooldown_explicit: bool = False,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.category = category
@@ -21,6 +24,10 @@ class ProviderError(RuntimeError):
         self.provider = provider
         self.model = model
         self.http_status = http_status
+        # Tokens/cost already spent on a response that was rejected before it
+        # became a ModelTurn (e.g. an empty length stop): the usage ledger must
+        # count those too, not only successful selections.
+        self.usage = dict(usage or {})
         # True when ``cooldown_seconds`` is what the PROVIDER stated (a
         # ``Retry-After`` header or an exhausted-quota body), not a local
         # category default. The patient cycle honours a stated cooldown even when

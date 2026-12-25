@@ -33,19 +33,13 @@ must filter `kind='build'` or it counts other passes.
 
 | Path | What |
 | --- | --- |
-| `skynet/reactor.py` | lifecycle: wake, schedule, recovery |
-| `skynet/react.py` | one ReAct episode |
-| `skynet/planner*`, `skynet/handoff.py` | planner and the standing agenda |
-| `skynet/memory*`, `skynet/store.py` | memory and store (SQLite, versioned schema) |
+| `skynet/core/` | the harness: reactor lifecycle, ReAct, planner, memory, store, self-improvement gate, policy and prompts |
 | `skynet/providers/` | model chain and its failure handling |
-| `skynet/self_improvement.py` | the self-modification gate |
-| `skynet/sudo_gate.py` | the only route to root |
-| `skynet/telegram_bot.py`, `skynet/webui.py` | owner interfaces |
-| `prompts/` | the prompts she reads — the single source, no copies in code |
-| `skills/` | procedures loaded on demand |
-| `tests/` | 1,664 tests; ruff and pyright blocking |
-| `deploy/` | systemd units |
-| `SOUL.md` | identity — the only authoritative document about who she is |
+| `skynet/clients/telegram/`, `skynet/clients/webui/` | owner interfaces |
+| `skynet/seeds/` | packaged defaults for the runtime prompts and `SOUL.md`; the runtime files are created from these on first start (never committed) |
+| `skynet/tests/` | 533 tests; ruff and pyright blocking |
+| `config/skynet.env.example` | template for the runtime configuration |
+| `config/deploy/` | systemd unit templates |
 
 ## What keeps it from falling apart
 
@@ -94,15 +88,15 @@ a paid rung needs three conditions at once, and the switch governing them can on
 
 **Telegram** — status, metrics, provider switching, logs on request, questions with
 buttons, root approvals. **WebUI** — the owner's window on the local network: the
-session tree (a session is a cycle), live chat, a prompt editor that commits and
-rolls back on a failed apply, lifecycle control. No authentication — the boundary is
+session tree (a session is a cycle), live chat, a prompt editor that applies an
+edit with a restart and health check, lifecycle control. No authentication — the boundary is
 the network, not the app; never expose it to the internet.
 
 ## Status, 3 December 2026
 
 - **1,631 commits** since 12 September 2026, **1,241** of them promoted through the
   gate.
-- **1,664 tests**, ruff and pyright blocking; the tree is clean — a new diagnostic
+- **533 tests**, ruff and pyright blocking; the tree is clean — a new diagnostic
   is a regression, not a baseline.
 - Longest unattended stretch: **about three weeks** (September 2026) — and it showed
   the main weakness: quality decayed, memory and planning drifting while the process
@@ -138,10 +132,11 @@ python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 ```
 
-Then install the MCP sensors you want (arXiv, DuckDuckGo, GitHub, okama), fill in
-the keys in `config/skynet.env`, render the units from `deploy/`, and start
-`python -m skynet`. Without `loginctl enable-linger` the units will not survive
-logout.
+Then copy `config/skynet.env.example` to `config/skynet.env` and fill in the keys,
+install the MCP sensors you want (arXiv, DuckDuckGo, GitHub, okama), render the units
+from `config/deploy/`, and start `python -m skynet`. On first start the runtime
+`SOUL.md`, `prompts/` and `skills/` are created from `skynet/seeds/` (they stay
+outside git). Without `loginctl enable-linger` the units will not survive logout.
 
 Written for personal use. The easiest path is to hand it to your coding agent: let
 it study the tree, fix it for your machine, deploy it. Out-of-the-box operation for
@@ -150,11 +145,11 @@ third parties is not a priority.
 ## Tests
 
 ```bash
-./scripts/test.sh            # ruff + pyright + pytest
-./scripts/test.sh --coverage # plus a per-module coverage report
+.venv/bin/python -m skynet.core.verify   # selfcheck, compileall, import smoke, ruff, pyright, pytest
+.venv/bin/python -m pytest -q            # pytest only
 ```
 
-The local mirror of the gate: the same three stages, the same budget.
+The local mirror of the gate: the same stages, the same budget.
 
 ## Directions
 

@@ -4,12 +4,16 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any
 
-from .errors import ProviderError
-from .fallback import FallbackProvider
-from .ollama import OllamaCloudProvider
-from .openai_compatible import OpenAICompatibleProvider
-from .openrouter import OpenRouterProvider
+from skynet.providers.errors import ProviderError
+from skynet.providers.fallback import FallbackProvider
+from skynet.providers.ollama import OllamaCloudProvider
+from skynet.providers.openai_compatible import OpenAICompatibleProvider
+from skynet.providers.openrouter import OpenRouterProvider
+from skynet.providers.specs import DEFAULT_ENABLED as _DEFAULT_ENABLED
+from skynet.providers.specs import ENABLE_FLAGS as _ENABLE_FLAGS
+from skynet.providers.specs import PAID_PROVIDER_NAMES
 
 
 def _split(value: str) -> list[str]:
@@ -72,6 +76,13 @@ PROVIDER_ALIASES: dict[str, str] = {
     "minimax": "minimax_m31_flash",
     "minimax_flash": "minimax_m31_flash",
     "minimax_m3_1_flash": "minimax_m31_flash",
+    # Qwen4 35B A3B on the NIM endpoint: the second non-Nemotron free family,
+    # measured answering the plain ping (65 s cold, reasoning channel on) and
+    # carried by the owner's paid->super->qwen->lightning->nano chain.
+    "qwen4_35b_a3b": "qwen4_35b_a3b",
+    "qwen": "qwen4_35b_a3b",
+    "qwen4": "qwen4_35b_a3b",
+    "qwen4_35b": "qwen4_35b_a3b",
     "ollama_gemma": "ollama_gemma",
     "ollama": "ollama_gemma",
     "ollama_cloud": "ollama_gemma",
@@ -95,311 +106,364 @@ def canonical_provider_name(name: str) -> str:
     return PROVIDER_ALIASES.get(name, name)
 
 
-def build_provider() -> FallbackProvider:
-    """Build the configured provider chain from environment variables.
+def _build_ollama_gemma() -> Any:
+    keys = _split(os.getenv("OLLAMA_API_KEYS", ""))
+    legacy_key = os.getenv("SKYNET_LLM_API_KEY", "")
+    if not keys and legacy_key:
+        keys = [legacy_key]
+    if not keys or not _provider_enabled("ollama_gemma", True):
+        return None
+    return (OllamaCloudProvider(
+        name="ollama_gemma",
+        base_url=os.getenv("OLLAMA_BASE_URL", "https://ollama.com/v1"),
+        keys=keys,
+        model=os.getenv("OLLAMA_MODEL", os.getenv("SKYNET_LLM_MODEL", "gemma4:31b")),
+        cooldown_seconds=float(os.getenv("OLLAMA_KEY_COOLDOWN_SECONDS", "60")),
+        max_attempts=int(os.getenv("OLLAMA_MAX_ATTEMPTS", "3")),
+        timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
+        max_output_tokens=int(os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "8192")),
+        network_cooldown_seconds=float(os.getenv("OLLAMA_NETWORK_COOLDOWN_SECONDS", "60")),
+    ))
 
-    Every provider in the configured chain is constructed even when it is
-    currently inactive, so the money-boost flag can be toggled at runtime: the
-    fallback provider filters by `active_chain_names()` on each call instead of
-    the process having to restart.
-    """
-    chain = _split(os.getenv("SKYNET_PROVIDER_CHAIN", DEFAULT_CHAIN)) or _split(DEFAULT_CHAIN)
-    providers = []
-    for raw_name in chain:
-        name = canonical_provider_name(raw_name)
-        if name == "ollama_gemma":
-            keys = _split(os.getenv("OLLAMA_API_KEYS", ""))
-            legacy_key = os.getenv("SKYNET_LLM_API_KEY", "")
-            if not keys and legacy_key:
-                keys = [legacy_key]
-            if not keys or not _provider_enabled("ollama_gemma", True):
-                continue
-            providers.append(OllamaCloudProvider(
-                name="ollama_gemma",
-                base_url=os.getenv("OLLAMA_BASE_URL", "https://ollama.com/v1"),
-                keys=keys,
-                model=os.getenv("OLLAMA_MODEL", os.getenv("SKYNET_LLM_MODEL", "gemma4:31b")),
-                cooldown_seconds=float(os.getenv("OLLAMA_KEY_COOLDOWN_SECONDS", "60")),
-                max_attempts=int(os.getenv("OLLAMA_MAX_ATTEMPTS", "3")),
-                timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120")),
-                max_output_tokens=int(os.getenv("OLLAMA_MAX_OUTPUT_TOKENS", "8192")),
-                network_cooldown_seconds=float(os.getenv("OLLAMA_NETWORK_COOLDOWN_SECONDS", "60")),
-            ))
-        elif name == "nvidia_deepseek":
-            key = os.getenv("DEEPSEEK_API_KEY", os.getenv("NVIDIA_API_KEY", ""))
-            if _provider_enabled("nvidia_deepseek", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="nvidia_deepseek",
-                    base_url=os.getenv("DEEPSEEK_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # The rung is named for the model it is configured to carry.
-                    # NIM lists deepseek-ai/deepseek-v4.1-flash (the renamed id)
-                    # but serves no bytes on either the streaming or the
-                    # non-streaming path (measured 2026-09-26: idle past 60s,
-                    # connection dropped), so this rung is normally the one
-                    # disabled in a live env.
-                    model=os.getenv("DEEPSEEK_MODEL", "deepseek-ai/deepseek-v4.1-flash"),
-                    timeout_seconds=float(os.getenv("DEEPSEEK_TIMEOUT_SECONDS", "120")),
-                    max_output_tokens=int(os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS", "8192")),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("DEEPSEEK_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                    cooldown_overrides={
-                        429: float(os.getenv("DEEPSEEK_RATE_LIMIT_COOLDOWN_SECONDS", "300")),
-                        500: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
-                        502: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
-                        503: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
-                        504: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
-                    },
-                    network_cooldown_seconds=float(os.getenv("DEEPSEEK_NETWORK_COOLDOWN_SECONDS", "60")),
-                ))
-        elif name == "nvidia_ultra":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("nvidia_ultra", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="nvidia_ultra",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    model=os.getenv("NEMOTRON_ULTRA_MODEL", os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")),
-                    timeout_seconds=float(os.getenv("NEMOTRON_ULTRA_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "120"))),
-                    max_output_tokens=int(os.getenv("NEMOTRON_ULTRA_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("NEMOTRON_ULTRA_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                ))
-        elif name == "nvidia_super":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("nvidia_super", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="nvidia_super",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # NIM renamed the rung's model on 2026-10-17: the free catalog
-                    # now lists ``nemotron-3.5-super-vl-120b-a12b`` (vision-language,
-                    # 120B A12B) and no longer carries the 3-super id this rung was
-                    # built against. Confirmed against ``GET /v1/models`` plus three
-                    # live completions before the switch.
-                    model=os.getenv("NEMOTRON_SUPER_MODEL", os.getenv("NEMOTRON_MODEL", os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"))),
-                    timeout_seconds=float(os.getenv("NEMOTRON_SUPER_TIMEOUT_SECONDS", os.getenv("NEMOTRON_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "120")))),
-                    max_output_tokens=int(os.getenv("NEMOTRON_SUPER_MAX_OUTPUT_TOKENS", os.getenv("NEMOTRON_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192")))),
-                    # No leak guard: nemotron returns reasoning in ``content`` on
-                    # the no-tools planner path, and the guard turned a parseable
-                    # reply into ``response_quality`` provider errors on the live
-                    # switch. The ReAct Finish-Report parser already refuses prose,
-                    # so the provider-level guard only hurts.
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("NEMOTRON_SUPER_PROXY_URL", os.getenv("NEMOTRON_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", ""))) or None,
-                ))
-        elif name == "nvidia_lightning":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("nvidia_lightning", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="nvidia_lightning",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # 30B A3B Mamba-2/MoE hybrid: measured 0.7-2.9s on plain text
-                    # and 1M-token context, so it is the fast NIM rung. It is a
-                    # reasoning model (``reasoning_content``), and on a tools turn
-                    # it can spend the whole output budget thinking before it
-                    # emits the call (measured once in three: 1024 tokens,
-                    # finish_reason=length, no call). That is the retryable
-                    # empty-length case the response-quality guard already
-                    # handles; the tricky part is only the budget sizing.
-                    model=os.getenv("NEMOTRON_LIGHTNING_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"),
-                    timeout_seconds=float(os.getenv("NEMOTRON_LIGHTNING_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "120"))),
-                    max_output_tokens=int(os.getenv("NEMOTRON_LIGHTNING_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("NEMOTRON_LIGHTNING_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                ))
-        elif name == "nvidia_nano":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("nvidia_nano", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="nvidia_nano",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # 30B A3B omni reasoning model, and the cheapest fast rung NIM
-                    # offers: measured 5/5 answers, 1.0s median, 75 output tokens
-                    # (2026-11-02, interleaved against the rungs this chain already
-                    # carries). Its budget is what matters -- like every nemotron
-                    # here it spends tokens thinking first, and a tight ceiling
-                    # turns a good answer into the response-quality failure class.
-                    model=os.getenv("NEMOTRON_NANO_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"),
-                    timeout_seconds=float(os.getenv("NEMOTRON_NANO_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "120"))),
-                    max_output_tokens=int(os.getenv("NEMOTRON_NANO_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("NEMOTRON_NANO_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                ))
-        elif name == "minimax_m31_flash":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("minimax_m31_flash", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="minimax_m31_flash",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # A different vendor family on the same NIM endpoint, so its
-                    # quota is its own: measured 2026-11-11 with this chain's key,
-                    # 5/5 answers and zero 429 in a five-ping burst while
-                    # ``nvidia_ultra`` carried 7226 429s in the ledger. It is the
-                    # only NIM rung here whose quota is not the squeezed one, which
-                    # is why the owner put it at the head of the ladder. It is
-                    # slow (20-33 s against ultra's 6.6 s on the same prompt), so
-                    # the per-rung budget is generous rather than tight.
-                    model=os.getenv("MINIMAX_MODEL", "minimaxai/minimax-m3.1-flash"),
-                    timeout_seconds=float(os.getenv("MINIMAX_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "300"))),
-                    max_output_tokens=int(os.getenv("MINIMAX_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("MINIMAX_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                ))
-        elif name == "zai_glm47_flash":
-            key = os.getenv("ZAI_API_KEY", "")
-            if _provider_enabled("zai_glm47_flash", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="zai_glm47_flash",
-                    base_url=os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4"),
-                    api_key=key,
-                    model=os.getenv("ZAI_MODEL", "glm-4.7-flash"),
-                    # Free-tier latency measured up to ~167s on a ~190k-token
-                    # prompt, so the rung's own budget is generous. When a
-                    # timeout ladder is configured, its rung still governs the
-                    # ladder strikes.
-                    timeout_seconds=float(os.getenv("ZAI_TIMEOUT_SECONDS", "300")),
-                    proxy_url=os.getenv("ZAI_PROXY_URL", "") or None,
-                    # 429 is Z.AI code 1305 ("service may be temporarily
-                    # overloaded"): a measured burst was blocked for ~50-70s, so
-                    # the rung brakes longer than the 60s default.
-                    cooldown_overrides={429: float(os.getenv("ZAI_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
-                    extra_body=_zai_extra_body(),
-                ))
-        elif name == "zai_glm45_flash":
-            key = os.getenv("ZAI_API_KEY", "")
-            if _provider_enabled("zai_glm45_flash", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="zai_glm45_flash",
-                    base_url=os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4"),
-                    api_key=key,
-                    model=os.getenv("ZAI_GLM45_MODEL", "glm-4.5-flash"),
-                    timeout_seconds=float(os.getenv("ZAI_TIMEOUT_SECONDS", "300")),
-                    proxy_url=os.getenv("ZAI_PROXY_URL", "") or None,
-                    cooldown_overrides={429: float(os.getenv("ZAI_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
-                    extra_body=_zai_extra_body(),
-                ))
-        elif name == "mistral_leanstral":
-            key = os.getenv("MISTRAL_API_KEY", "")
-            if _provider_enabled("mistral_leanstral", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="mistral_leanstral",
-                    base_url=os.getenv("MISTRAL_BASE_URL", "https://api.mistral.ai/v1"),
-                    api_key=key,
-                    model=os.getenv("MISTRAL_LEANSTRAL_MODEL", "labs-leanstral-1-5"),
-                    timeout_seconds=float(os.getenv("MISTRAL_TIMEOUT_SECONDS", "300")),
-                    # No temperature/top_p and no output clamp. The model rejects a
-                    # sampling temperature ("top_p must be 1 when using green mode",
-                    # measured 2026-09-27), and the free tier served 13893
-                    # completion tokens with no ceiling error, so the reactor's own
-                    # SKYNET_OUTPUT_TOKENS budget flows through unclamped.
-                    cooldown_overrides={429: float(os.getenv("MISTRAL_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
-                ))
-        elif name == "mistral_codestral":
-            key = os.getenv("MISTRAL_API_KEY", "")
-            if _provider_enabled("mistral_codestral", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="mistral_codestral",
-                    base_url=os.getenv("MISTRAL_BASE_URL", "https://api.mistral.ai/v1"),
-                    api_key=key,
-                    # ``mistral-code-latest`` is the same model as
-                    # ``codestral-latest`` (both ids resolve to codestral-2508),
-                    # so one rung carries it instead of a duplicate whose shared
-                    # per-model quota would 429 immediately.
-                    model=os.getenv("MISTRAL_CODESTRAL_MODEL", "codestral-latest"),
-                    timeout_seconds=float(os.getenv("MISTRAL_TIMEOUT_SECONDS", "300")),
-                    cooldown_overrides={429: float(os.getenv("MISTRAL_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
-                ))
-        elif name == "muse_glimmer":
-            key = os.getenv("NVIDIA_API_KEY", "")
-            if _provider_enabled("muse_glimmer", True) and key:
-                providers.append(OpenAICompatibleProvider(
-                    name="muse_glimmer",
-                    base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
-                    api_key=key,
-                    # 29.6B dense multimodal model from Meta. We do not send
-                    # images; it is here for its text reasoning and tool calling
-                    # (measured: clean ``finish_reason=tool_calls`` in 5.7s, and
-                    # a separate ``reasoning_content`` field). It is the slowest
-                    # of the NIM rungs, so it sits at the tail of the chain.
-                    model=os.getenv("MUSE_GLIMMER_MODEL", "meta/muse-glimmer-30b"),
-                    timeout_seconds=float(os.getenv("MUSE_GLIMMER_TIMEOUT_SECONDS", os.getenv("NVIDIA_TIMEOUT_SECONDS", "120"))),
-                    max_output_tokens=int(os.getenv("MUSE_GLIMMER_MAX_OUTPUT_TOKENS", os.getenv("NVIDIA_MAX_OUTPUT_TOKENS", "8192"))),
-                    temperature=1.0,
-                    top_p=0.95,
-                    proxy_url=os.getenv("MUSE_GLIMMER_PROXY_URL", os.getenv("NVIDIA_PROXY_URL", "")) or None,
-                ))
-        elif name == "openrouter_deepseek":
-            key = os.getenv("OPENROUTER_API_KEY", "")
-            if _provider_enabled("openrouter_deepseek", False) and key:
-                providers.append(OpenRouterProvider(
-                    name="openrouter_deepseek",
-                    base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-                    api_key=key,
-                    model=os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
-                    timeout_seconds=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "30")),
-                    max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
-                    retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
-                    # The idle timeout is the hang budget: it only fires on
-                    # silence, so a long active reasoning stream is not cut off.
-                    # The overall deadline is off unless an operator sets it.
-                    chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
-                    stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
-                ))
-        elif name == "openrouter_glm":
-            # A second rung on the same openrouter endpoint: openrouter_deepseek
-            # is the primary model, this one is the backup. A distinct ``name``
-            # keeps their cooldowns independent, so a bad DeepSeek window does
-            # not bench the backup.
-            key = os.getenv("OPENROUTER_API_KEY", "")
-            if _provider_enabled("openrouter_glm", False) and key:
-                providers.append(OpenRouterProvider(
-                    name="openrouter_glm",
-                    base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-                    api_key=key,
-                    model=os.getenv("OPENROUTER_GLM_MODEL", "z-ai/glm-5.3-flash"),
-                    timeout_seconds=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "30")),
-                    max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
-                    retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
-                    chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
-                    stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
-                ))
-        elif name == "particle_free":
-            # The free rung, same endpoint, and the top of the owner's ladder
-            # (2026-11-30). Probed against this chain's own key before it was
-            # wired: 6/6 answers at 1.2 s median (0.75-2.15 s), a 15-call burst
-            # with zero 429 at an advertised 500/min, SSE streaming that arrives
-            # as reasoning deltas then content, and a correct tool call
-            # (``read {"path": "/etc/hostname"}``) completed in a second turn.
-            # It is a reasoning model, so reasoning is spent from the same
-            # ``max_tokens`` budget: at 64 tokens the content came back empty with
-            # ``finish_reason=length``, which is why the naming call's 1024 is the
-            # floor this rung is safe for. Free is a price, not a class: it keeps
-            # the free context ceiling unless an operator raises it.
-            key = os.getenv("OPENROUTER_API_KEY", "")
-            if _provider_enabled("particle_free", True) and key:
-                providers.append(OpenRouterProvider(
-                    name="particle_free",
-                    base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-                    api_key=key,
-                    model=os.getenv("PARTICLE_MODEL", "particle-ai/particle-1:free"),
-                    timeout_seconds=float(os.getenv("PARTICLE_TIMEOUT_SECONDS", "30")),
-                    max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
-                    retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
-                    chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
-                    stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
-                ))
-    if not providers:
-        raise ProviderError("no provider is configured", category="configuration", retryable=False)
+
+def _build_nvidia_deepseek() -> Any:
+    return _build_nim_rung(
+        "nvidia_deepseek",
+        key_env=("DEEPSEEK_API_KEY", "NVIDIA_API_KEY"),
+        base_url_env="DEEPSEEK_BASE_URL",
+        cooldown_overrides={
+            429: float(os.getenv("DEEPSEEK_RATE_LIMIT_COOLDOWN_SECONDS", "300")),
+            500: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
+            502: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
+            503: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
+            504: float(os.getenv("DEEPSEEK_SERVER_COOLDOWN_SECONDS", "60")),
+        },
+        network_cooldown_seconds=60.0,
+    )
+
+
+# Every NIM rung shares one endpoint, one key, one proxy chain, one sampling
+# pair and one 120s/8192 fallback budget; a rung is only its name and the env
+# chain that resolves its model, timeout, output clamp and proxy. The table is
+# the collapse of six identical builder bodies (the structure report listed
+# them as sim-0.85 clones); it is split out of the builders so any change to
+# the endpoint, the sampling or a chain is made once instead of six times.
+_NIM_RUNGS: dict[str, tuple[tuple[str, ...], str, tuple[str, ...], str, tuple[str, ...], str, tuple[str, ...], str]] = {
+    # super was renamed on 2026-10-17: the free catalog now lists
+    # nemotron-3.5-super-vl-120b-a12b (vision-language, 120B A12B) and no
+    # longer carries the 3-super id. Confirmed against GET /v1/models plus
+    # three live completions. No leak guard: nemotron returns reasoning in
+    # ``content`` on the no-tools planner path and the guard only produced
+    # ``response_quality`` errors; the Finish-Report parser refuses prose.
+    "nvidia_super": (
+        ("NEMOTRON_SUPER_MODEL", "NEMOTRON_MODEL", "NVIDIA_MODEL"),
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        ("NEMOTRON_SUPER_TIMEOUT_SECONDS", "NEMOTRON_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "120",
+        ("NEMOTRON_SUPER_MAX_OUTPUT_TOKENS", "NEMOTRON_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("NEMOTRON_SUPER_PROXY_URL", "NEMOTRON_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    "nvidia_ultra": (
+        ("NEMOTRON_ULTRA_MODEL", "NVIDIA_MODEL"),
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        ("NEMOTRON_ULTRA_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "120",
+        ("NEMOTRON_ULTRA_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("NEMOTRON_ULTRA_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # 30B A3B Mamba-2/MoE hybrid: 0.7-2.9s on plain text and 1M-token context,
+    # so it is the fast NIM rung. It is a reasoning model and on a tools turn
+    # can spend the whole output budget thinking (1024 tokens,
+    # finish_reason=length, no call), the retryable empty-length case.
+    "nvidia_lightning": (
+        ("NEMOTRON_LIGHTNING_MODEL",),
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        ("NEMOTRON_LIGHTNING_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "120",
+        ("NEMOTRON_LIGHTNING_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("NEMOTRON_LIGHTNING_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # 30B A3B omni reasoning model, the cheapest fast rung NIM offers: measured
+    # 5/5 answers, 1.0s median, 75 output tokens (2026-11-02). Its budget is
+    # what matters -- like every nemotron here it spends tokens thinking first.
+    "nvidia_nano": (
+        ("NEMOTRON_NANO_MODEL",),
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        ("NEMOTRON_NANO_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "120",
+        ("NEMOTRON_NANO_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("NEMOTRON_NANO_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # A different vendor family on the same NIM endpoint, so its quota is its
+    # own: measured 2026-11-11, 5/5 answers and zero 429 in a five-ping burst
+    # while nvidia_ultra carried 7226 429s in the ledger. Slow (20-33s against
+    # ultra's 6.6s), so the per-rung budget is generous rather than tight.
+    "minimax_m31_flash": (
+        ("MINIMAX_MODEL",),
+        "minimaxai/minimax-m3.1-flash",
+        ("MINIMAX_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "300",
+        ("MINIMAX_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("MINIMAX_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # Qwen4 35B A3B on NIM: a reasoning model with a slow cold start (~65s on a
+    # plain ping), so its budget is generous.
+    "qwen4_35b_a3b": (
+        ("QWEN_MODEL",),
+        "qwen/qwen4-35b-a3b",
+        ("QWEN_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "300",
+        ("QWEN_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("QWEN_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # DeepSeek keeps its own key chain (DEEPSEEK_API_KEY first, then NVIDIA_API_KEY),
+    # its own base-url override, per-status cooldown overrides and a 60s network
+    # cooldown, so they are passed through the wrapper instead of the defaults.
+    "nvidia_deepseek": (
+        ("DEEPSEEK_MODEL",),
+        "deepseek-ai/deepseek-v4.1-flash",
+        ("DEEPSEEK_TIMEOUT_SECONDS",),
+        "120",
+        ("DEEPSEEK_MAX_OUTPUT_TOKENS",),
+        "8192",
+        ("DEEPSEEK_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+    # Glimmer inherits NVIDIA_TIMEOUT_SECONDS / NVIDIA_MAX_OUTPUT_TOKENS as fallbacks
+    # for its own timeout/output env vars, carried by the rung table like every other
+    # NIM builder.
+    "muse_glimmer": (
+        ("MUSE_GLIMMER_MODEL",),
+        "meta/muse-glimmer-30b",
+        ("MUSE_GLIMMER_TIMEOUT_SECONDS", "NVIDIA_TIMEOUT_SECONDS"),
+        "120",
+        ("MUSE_GLIMMER_MAX_OUTPUT_TOKENS", "NVIDIA_MAX_OUTPUT_TOKENS"),
+        "8192",
+        ("MUSE_GLIMMER_PROXY_URL", "NVIDIA_PROXY_URL"),
+        "",
+    ),
+}
+
+
+def _env_chain(names: tuple[str, ...]) -> str:
+    """The first of ``names`` that is set in the environment, else ''."""
+    for name in names:
+        value = os.getenv(name)
+        if value is not None:
+            return value
+    return ""
+
+
+def _build_nim_rung(
+    name: str,
+    key_env: tuple[str, ...] = ("NVIDIA_API_KEY",),
+    base_url_env: str = "NVIDIA_BASE_URL",
+    cooldown_overrides: dict[int, float] | None = None,
+    network_cooldown_seconds: float = 2.0,
+) -> Any:
+    key = _env_chain(key_env)
+    model_names, default_model, timeout_names, default_timeout, output_names, default_output, proxy_names, default_proxy = _NIM_RUNGS[name]
+    if _provider_enabled(name, True) and key:
+        return (OpenAICompatibleProvider(
+            name=name,
+            base_url=os.getenv(base_url_env, "https://integrate.api.nvidia.com/v1"),
+            api_key=key,
+            model=os.getenv(model_names[0], _env_chain(model_names[1:]) or default_model),
+            timeout_seconds=float(os.getenv(timeout_names[0], _env_chain(timeout_names[1:]) or default_timeout)),
+            max_output_tokens=int(os.getenv(output_names[0], _env_chain(output_names[1:]) or default_output)),
+            temperature=1.0,
+            top_p=0.95,
+            proxy_url=os.getenv(proxy_names[0], _env_chain(proxy_names[1:]) or default_proxy) or None,
+            cooldown_overrides=cooldown_overrides,
+            network_cooldown_seconds=network_cooldown_seconds,
+        ))
+    return None
+
+
+def _build_nvidia_ultra() -> Any:
+    return _build_nim_rung("nvidia_ultra")
+
+
+def _build_nvidia_super() -> Any:
+    return _build_nim_rung("nvidia_super")
+
+
+def _build_nvidia_lightning() -> Any:
+    return _build_nim_rung("nvidia_lightning")
+
+
+def _build_nvidia_nano() -> Any:
+    return _build_nim_rung("nvidia_nano")
+
+
+def _build_minimax_m31_flash() -> Any:
+    return _build_nim_rung("minimax_m31_flash")
+
+
+def _build_qwen4_35b_a3b() -> Any:
+    return _build_nim_rung("qwen4_35b_a3b")
+
+
+# The two Z.AI rungs share one endpoint, one key, one budget, one proxy and one
+# 429 brake; they differ only in which model variable resolves the model id.
+# Free-tier latency was measured up to ~167s on a ~190k-token prompt, so the
+# rung's own budget is generous; when a timeout ladder is configured, its rung
+# still governs the ladder strikes. 429 is Z.AI code 1305 ("service may be
+# temporarily overloaded"): a measured burst was blocked for ~50-70s, so the
+# rung brakes longer than the 60s default.
+_ZAI_RUNGS: dict[str, tuple[str, str]] = {
+    "zai_glm47_flash": ("ZAI_MODEL", "glm-4.7-flash"),
+    "zai_glm45_flash": ("ZAI_GLM45_MODEL", "glm-4.5-flash"),
+}
+
+
+def _build_zai_rung(name: str) -> Any:
+    key = os.getenv("ZAI_API_KEY", "")
+    model_env, default_model = _ZAI_RUNGS[name]
+    if _provider_enabled(name, True) and key:
+        return (OpenAICompatibleProvider(
+            name=name,
+            base_url=os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4"),
+            api_key=key,
+            model=os.getenv(model_env, default_model),
+            timeout_seconds=float(os.getenv("ZAI_TIMEOUT_SECONDS", "300")),
+            proxy_url=os.getenv("ZAI_PROXY_URL", "") or None,
+            cooldown_overrides={429: float(os.getenv("ZAI_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
+            extra_body=_zai_extra_body(),
+        ))
+    return None
+
+
+def _build_zai_glm47_flash() -> Any:
+    return _build_zai_rung("zai_glm47_flash")
+
+
+def _build_zai_glm45_flash() -> Any:
+    return _build_zai_rung("zai_glm45_flash")
+
+
+# The two Mistral rungs share one endpoint, one key, one budget and one 429
+# brake; they differ only in which model variable resolves the model id.
+# Neither rung sends a temperature/top_p or an output clamp: leanstral rejects
+# a sampling temperature ("top_p must be 1 when using green mode", measured
+# 2026-09-27) and the free tier served 13893 completion tokens with no ceiling
+# error, so the reactor's own SKYNET_OUTPUT_TOKENS budget flows through
+# unclamped. ``mistral-code-latest`` is the same model as ``codestral-latest``
+# (both ids resolve to codestral-2508), so one rung carries it instead of a
+# duplicate whose shared per-model quota would 429 immediately.
+_MISTRAL_RUNGS: dict[str, tuple[str, str]] = {
+    "mistral_leanstral": ("MISTRAL_LEANSTRAL_MODEL", "labs-leanstral-1-5"),
+    "mistral_codestral": ("MISTRAL_CODESTRAL_MODEL", "codestral-latest"),
+}
+
+
+def _build_mistral_rung(name: str) -> Any:
+    key = os.getenv("MISTRAL_API_KEY", "")
+    model_env, default_model = _MISTRAL_RUNGS[name]
+    if _provider_enabled(name, True) and key:
+        return (OpenAICompatibleProvider(
+            name=name,
+            base_url=os.getenv("MISTRAL_BASE_URL", "https://api.mistral.ai/v1"),
+            api_key=key,
+            model=os.getenv(model_env, default_model),
+            timeout_seconds=float(os.getenv("MISTRAL_TIMEOUT_SECONDS", "300")),
+            cooldown_overrides={429: float(os.getenv("MISTRAL_RATE_LIMIT_COOLDOWN_SECONDS", "120"))},
+        ))
+    return None
+
+
+def _build_mistral_leanstral() -> Any:
+    return _build_mistral_rung("mistral_leanstral")
+
+
+def _build_mistral_codestral() -> Any:
+    return _build_mistral_rung("mistral_codestral")
+
+
+def _build_muse_glimmer() -> Any:
+    return _build_nim_rung("muse_glimmer")
+
+
+# The two OpenRouter rungs share one openrouter endpoint, one key and one
+# timeout ladder; they differ only in which model variable resolves the model
+# id. A distinct ``name`` per rung keeps their cooldowns independent, so a
+# bad DeepSeek window does not bench the backup rung.
+_OPENROUTER_RUNGS: dict[str, tuple[str, str]] = {
+    "openrouter_deepseek": ("OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1017"),
+    "openrouter_glm": ("OPENROUTER_GLM_MODEL", "z-ai/glm-5.3-flash"),
+}
+
+
+def _build_openrouter_rung(name: str) -> Any:
+    key = os.getenv("OPENROUTER_API_KEY", "")
+    model_env, default_model = _OPENROUTER_RUNGS[name]
+    if _provider_enabled(name, False) and key:
+        return (OpenRouterProvider(
+            name=name,
+            base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            api_key=key,
+            model=os.getenv(model_env, default_model),
+            timeout_seconds=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "30")),
+            max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
+            retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
+            # The idle timeout is the hang budget: it only fires on
+            # silence, so a long active reasoning stream is not cut off.
+            # The overall deadline is off unless an operator sets it.
+            chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
+            stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
+        ))
+    return None
+
+
+def _build_openrouter_deepseek() -> Any:
+    return _build_openrouter_rung("openrouter_deepseek")
+
+
+def _build_openrouter_glm() -> Any:
+    return _build_openrouter_rung("openrouter_glm")
+
+
+def _build_particle_free() -> Any:
+    # The free rung, same endpoint, and the top of the owner's ladder
+    # (2026-11-30). Probed against this chain's own key before it was
+    # wired: 6/6 answers at 1.2 s median (0.75-2.15 s), a 15-call burst
+    # with zero 429 at an advertised 500/min, SSE streaming that arrives
+    # as reasoning deltas then content, and a correct tool call
+    # (``read {"path": "/etc/hostname"}``) completed in a second turn.
+    # It is a reasoning model, so reasoning is spent from the same
+    # ``max_tokens`` budget: at 64 tokens the content came back empty with
+    # ``finish_reason=length``, which is why the naming call's 1024 is the
+    # floor this rung is safe for. Free is a price, not a class: it keeps
+    # the free context ceiling unless an operator raises it.
+    key = os.getenv("OPENROUTER_API_KEY", "")
+    if _provider_enabled("particle_free", True) and key:
+        return (OpenRouterProvider(
+            name="particle_free",
+            base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            api_key=key,
+            model=os.getenv("PARTICLE_MODEL", "particle-ai/particle-1:free"),
+            timeout_seconds=float(os.getenv("PARTICLE_TIMEOUT_SECONDS", "30")),
+            max_attempts=int(os.getenv("OPENROUTER_MAX_ATTEMPTS", "1")),
+            retry_delay_seconds=float(os.getenv("OPENROUTER_RETRY_DELAY_SECONDS", "1")),
+            chunk_timeout_seconds=float(os.getenv("OPENROUTER_CHUNK_TIMEOUT_SECONDS", "900")),
+            stream_deadline_seconds=_optional_seconds(os.getenv("OPENROUTER_STREAM_DEADLINE_SECONDS", "0")),
+        ))
+    return None
+
+
+def _build_fallback(providers: list[Any]) -> FallbackProvider:
     state_path = os.getenv("SKYNET_PROVIDER_STATE", "")
     if not state_path and os.getenv("SKYNET_STATE"):
         state_path = str(Path(os.environ["SKYNET_STATE"]).with_name("provider-fallback.json"))
@@ -467,39 +531,50 @@ def _enabled(name: str, default: bool) -> bool:
 
 # Canonical enable flag per provider, shared by build_provider() and
 # active_chain_names(). Legacy aliases are accepted so an existing
-# config/skynet.env keeps working; the canonical (first) name wins.
-_ENABLE_FLAGS: dict[str, tuple[str, ...]] = {
-    "ollama_gemma": ("OLLAMA_GEMMA_ENABLED", "OLLAMA_ENABLED"),
-    "nvidia_deepseek": ("NVIDIA_DEEPSEEK_ENABLED", "DEEPSEEK_ENABLED"),
-    "nvidia_ultra": ("NEMOTRON_ULTRA_ENABLED", "NVIDIA_ENABLED"),
-    "nvidia_super": ("NEMOTRON_SUPER_ENABLED", "NEMOTRON_ENABLED", "NVIDIA_ENABLED"),
-    "nvidia_lightning": ("NEMOTRON_LIGHTNING_ENABLED", "NVIDIA_ENABLED"),
-    "nvidia_nano": ("NEMOTRON_NANO_ENABLED", "NVIDIA_ENABLED"),
-    "minimax_m31_flash": ("MINIMAX_ENABLED", "NVIDIA_ENABLED"),
-    "openrouter_deepseek": ("OPENROUTER_ENABLED",),
-    # The backup rung gets its own canonical flag ahead of the shared one, so a
-    # model the key does not carry can be parked without benching the primary on
-    # the same endpoint. A request for a model the key lacks answers HTTP 403,
-    # which classifies as `auth` and `fallback._is_fatal` treats as chain-fatal --
-    # an active mis-keyed rung would kill every call instead of costing one
-    # attempt. Measured on the live key 2026-12-03: the catalog carries
-    # `deepseek/deepseek-v4.1-flash-1017` and `z-ai/glm-5.3-flash`, while the
-    # plain `deepseek/deepseek-v4.1-flash` answers 403 (the owner swapped the
-    # primary slug for the cheaper variant).
-    "openrouter_glm": ("OPENROUTER_GLM_ENABLED", "OPENROUTER_ENABLED"),
-    # Free, so it has its own switch ahead of the shared key gate: a model the key
-    # does not carry must be parkable with one flag. It is deliberately NOT in
-    # ``PAID_PROVIDER_NAMES`` -- money-boost is off the question for a $0 rung.
-    "particle_free": ("PARTICLE_ENABLED", "OPENROUTER_ENABLED"),
-    "zai_glm47_flash": ("ZAI_ENABLED",),
-    "zai_glm45_flash": ("ZAI_ENABLED",),
-    "mistral_leanstral": ("MISTRAL_ENABLED",),
-    "mistral_codestral": ("MISTRAL_ENABLED",),
-    "muse_glimmer": ("MUSE_GLIMMER_ENABLED", "NVIDIA_ENABLED"),
-}
+# config/skynet.env keeps working; the canonical (first) name wins. The data
+# lives in ``skynet/providers/specs.py`` (ProviderSpec); the old names stay
+# imported under the same underscore aliases for readers of this module.
 
-# Providers that are off unless OPENROUTER_ENABLED turns them on.
-_DEFAULT_ENABLED: dict[str, bool] = {"openrouter_deepseek": False, "openrouter_glm": False}
+
+def build_provider() -> FallbackProvider:
+    """Build the configured provider chain from environment variables.
+
+    Every provider in the configured chain is constructed even when it is
+    currently inactive, so the money-boost flag can be toggled at runtime: the
+    fallback provider filters by `active_chain_names()` on each call instead of
+    the process having to restart.
+    """
+    chain = _split(os.getenv("SKYNET_PROVIDER_CHAIN", DEFAULT_CHAIN)) or _split(DEFAULT_CHAIN)
+    providers: list[Any] = []
+    builders: dict[str, Any] = {
+        "ollama_gemma": _build_ollama_gemma,
+        "nvidia_deepseek": _build_nvidia_deepseek,
+        "nvidia_ultra": _build_nvidia_ultra,
+        "nvidia_super": _build_nvidia_super,
+        "nvidia_lightning": _build_nvidia_lightning,
+        "nvidia_nano": _build_nvidia_nano,
+        "minimax_m31_flash": _build_minimax_m31_flash,
+        "qwen4_35b_a3b": _build_qwen4_35b_a3b,
+        "zai_glm47_flash": _build_zai_glm47_flash,
+        "zai_glm45_flash": _build_zai_glm45_flash,
+        "mistral_leanstral": _build_mistral_leanstral,
+        "mistral_codestral": _build_mistral_codestral,
+        "muse_glimmer": _build_muse_glimmer,
+        "openrouter_deepseek": _build_openrouter_deepseek,
+        "openrouter_glm": _build_openrouter_glm,
+        "particle_free": _build_particle_free,
+    }
+    for raw_name in chain:
+        name = canonical_provider_name(raw_name)
+        builder = builders.get(name)
+        if builder is None:
+            continue
+        provider = builder()
+        if provider is not None:
+            providers.append(provider)
+    if not providers:
+        raise ProviderError("no provider is configured", category="configuration", retryable=False)
+    return _build_fallback(providers)
 
 
 def _provider_enabled(name: str, default: bool) -> bool:
@@ -529,11 +604,9 @@ def _zai_extra_body() -> dict[str, object]:
 # in place, not deleted -- disabling is an environment decision
 # (`*_ENABLED=false`, a different `SKYNET_PROVIDER_CHAIN`) so they can be
 # re-enabled without a code change.
-DEFAULT_CHAIN = "particle_free,minimax_m31_flash,openrouter_deepseek,openrouter_glm,nvidia_deepseek,nvidia_super,nvidia_ultra,nvidia_lightning,zai_glm47_flash,zai_glm45_flash,mistral_leanstral,mistral_codestral,muse_glimmer,ollama_gemma"
+DEFAULT_CHAIN = "particle_free,minimax_m31_flash,qwen4_35b_a3b,openrouter_deepseek,openrouter_glm,nvidia_deepseek,nvidia_super,nvidia_ultra,nvidia_lightning,zai_glm47_flash,zai_glm45_flash,mistral_leanstral,mistral_codestral,muse_glimmer,ollama_gemma"
 
-# Providers that are only active while money-boost is on: the paid openrouter
-# rungs. The backup-model rung is gated exactly like the primary one.
-PAID_PROVIDER_NAMES = frozenset({"openrouter_deepseek", "openrouter_glm"})
+# PAID_PROVIDER_NAMES is derived from ProviderSpec (skynet/providers/specs.py).
 
 # The owner's own switches, one per rung, plus the context ceiling that follows
 # from a rung's class. Two files on purpose (owner decision 2026-10-16): the bot

@@ -1,0 +1,1 @@
+Become a more reliable, self-improving system. Keep running, understand your own code, find and repair real defects, and make each cycle leave the system measurably better than before.

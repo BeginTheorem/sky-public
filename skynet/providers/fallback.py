@@ -7,14 +7,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, NoReturn, cast
 
-from ..models import ModelTurn
-from ..provider import LLMProvider, Message, ToolSchema
-from .errors import ProviderError
+from skynet.core.models import ModelTurn
+from skynet.providers.errors import ProviderError
+from skynet.providers.provider import LLMProvider, Message, ToolSchema
+from skynet.providers.specs import PAID_PROVIDER_NAMES
 
 log = logging.getLogger("skynet.providers.fallback")
 
@@ -27,6 +27,11 @@ MIN_PROVIDER_COOLDOWN_SECONDS = 30.0
 # hour: long enough that a ten-rung ladder does not burn its calls on a broke
 # rung, short enough that a top-up is picked up in the same session.
 BILLING_PROVIDER_COOLDOWN_SECONDS = 1800.0
+
+#: A rung whose model deployment is absent from the account answers the same
+#: 404 until the operator changes the rung, so cool it like a billing fault
+#: rather than re-striking it every few seconds.
+MODEL_MISSING_PROVIDER_COOLDOWN_SECONDS = 1800.0
 
 #: A rung that fails again and again multiplies its OWN cooldown, so a dead rung
 #: steps further out of the way instead of being re-elected at the top of every
@@ -49,8 +54,23 @@ def is_chain_fatal(category: str, *, retryable: bool) -> bool:
     names the model and never the chain.
     """
     return category in {"invalid_request", "configuration"} or (
-        not retryable and category not in {"invalid_response", "prompt_too_long", "billing"}
+        not retryable and category not in {"invalid_response", "prompt_too_long", "billing", "model_missing"}
     )
+
+def cooldown_floor_for(category: str) -> float:
+    """The one floor table both cycles read, so patient and sequential agree.
+
+    A rung that cannot pay or whose model is absent answers identically on
+    every strike; half an hour keeps the ladder from re-striking it while the
+    owner refills or reconfigures. Every other category brakes for at least
+    ``MIN_PROVIDER_COOLDOWN_SECONDS``.
+    """
+    if category == "billing":
+        return BILLING_PROVIDER_COOLDOWN_SECONDS
+    if category == "model_missing":
+        return MODEL_MISSING_PROVIDER_COOLDOWN_SECONDS
+    return MIN_PROVIDER_COOLDOWN_SECONDS
+
 
 # The terminal texts the chain can raise, as recorded in ``run_results.failure``.
 # They name DIFFERENT failure classes and are disjoint on the live ledger
@@ -155,18 +175,18 @@ class FallbackProvider:
     # Last active view that was logged, used only to journal real chain changes.
     _active_snapshot: tuple[str, ...] = ()
 
-    # Optional callable that picks an orchestration strategy for this call.
-    # Return "parallel" to strike every unblocked provider concurrently and
-    # answer with the first successful rung (wall-clock = fastest answering
-    # provider instead of the sum of failures). Return anything else (or None,
-    # the default) to keep the historical one-strike sequential path
-    # byte-for-byte. Re-read at every call so the operator can switch strategy
-    # without a restart.
-    strategy_selector: Callable[[], str] | None = None
+    # One lock for every state mutation and its persistence: strikes can arrive
+    # from bounded worker threads, and a read-modify-write of the failure streak
+    # or a concurrent state-file write must not lose an increment.
+    _state_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     # Advertises the patient call to the ReAct runner without making every fake
     # provider in the tests accept the ``patient`` keyword.
     supports_patient_wait: ClassVar[bool] = True
+    # Advertises the ``deadline`` keyword so bounded callers (memory loop,
+    # planner) can hand their wall-clock budget to the chain without making
+    # every fake provider in the tests accept it.
+    supports_call_deadline: ClassVar[bool] = True
 
     def __post_init__(self) -> None:
         if not self.providers:
@@ -205,29 +225,26 @@ class FallbackProvider:
             return
         names = {self._name(provider) for provider in self.providers}
         blocked = self._blocked_until if self._blocked_until is not None else {}
-        stored_blocked = stored.get("blocked_until")
-        if isinstance(stored_blocked, dict):
-            for key, value in stored_blocked.items():
+        def merge_stored_map(source: dict[str, Any], coerce: Callable[[Any], Any], target: dict[str, Any]) -> dict[str, Any]:
+            for key, value in source.items():
                 name = str(key)
                 if name not in names:
                     # A provider that left the chain must not linger as garbage.
                     continue
                 try:
-                    blocked[name] = float(value)  # type: ignore[arg-type]
+                    target[name] = coerce(value)
                 except (TypeError, ValueError):
                     continue
+            return target
+
+        stored_blocked = stored.get("blocked_until")
+        if isinstance(stored_blocked, dict):
+            blocked = merge_stored_map(stored_blocked, float, blocked)
         self._blocked_until = blocked
         streak = self._failure_streak if self._failure_streak is not None else {}
         stored_streak = stored.get("failure_streak")
         if isinstance(stored_streak, dict):
-            for key, value in stored_streak.items():
-                name = str(key)
-                if name not in names:
-                    continue
-                try:
-                    streak[name] = max(0, int(value))  # type: ignore[arg-type]
-                except (TypeError, ValueError):
-                    continue
+            streak = merge_stored_map(stored_streak, lambda value: max(0, int(value)), streak)
         self._failure_streak = streak
         key_state = stored.get("key_state")
         if isinstance(key_state, dict):
@@ -335,16 +352,17 @@ class FallbackProvider:
         following step was skipped as still cooling down -- three such aborts
         escalated to provider_lockout while the provider was actively answering.
         """
-        blocked = self._blocked_until or {}
-        streak = self._failure_streak if self._failure_streak is not None else {}
-        if name in blocked or name in streak:
-            blocked.pop(name, None)
-            # The rung answered, so its failure streak is history: the next
-            # failure starts from the base cooldown instead of inheriting the
-            # escalation a previous outage earned.
-            streak.pop(name, None)
-            self._failure_streak = streak
-            self._save_state()
+        with self._state_lock:
+            blocked = self._blocked_until or {}
+            streak = self._failure_streak if self._failure_streak is not None else {}
+            if name in blocked or name in streak:
+                blocked.pop(name, None)
+                # The rung answered, so its failure streak is history: the next
+                # failure starts from the base cooldown instead of inheriting the
+                # escalation a previous outage earned.
+                streak.pop(name, None)
+                self._failure_streak = streak
+                self._save_state()
 
     def _active_providers(self) -> list[LLMProvider]:
         """The subset of the constructed chain the supplier currently lists.
@@ -353,8 +371,11 @@ class FallbackProvider:
         mutated: a provider that leaves the active chain (money-boost off) must
         come back when it is re-enabled (money-boost on) without a process
         restart. Cooldowns live in ``self._blocked_until`` keyed by name, so
-        they survive every reload. An empty or failed supplier keeps the full
-        chain rather than starving the organism.
+        they survive every reload. A FAILED supplier keeps the current chain
+        (a reading error must not starve the organism), but an explicit empty
+        or unmatched set is the owner's decision to disable every rung: the
+        chain returns nothing and the call says so, instead of silently
+        re-enabling what was just switched off.
         """
         if self.active_names is None:
             return list(self.providers)
@@ -364,10 +385,10 @@ class FallbackProvider:
             log.exception("provider chain supplier failed; keeping the current chain")
             return list(self.providers)
         if not active:
-            return list(self.providers)
+            return []
         selected = [provider for provider in self.providers if self._name(provider) in active]
         if not selected:
-            return list(self.providers)
+            return []
         names = tuple(self._name(provider) for provider in selected)
         if names != self._active_snapshot:
             self._active_snapshot = names
@@ -387,6 +408,7 @@ class FallbackProvider:
         tools: Sequence[ToolSchema] = (),
         patient: bool = False,
         tool_choice: dict[str, Any] | None = None,
+        deadline: float | None = None,
     ) -> ModelTurn:
         """Answer through the chain.
 
@@ -394,20 +416,36 @@ class FallbackProvider:
         is retried in place -- each provider gets ``attempts_per_provider``
         grouped strikes separated by escalating waits, a provider that fails its
         last strike is locked, and a fully dead chain is waited out and re-passed
-        instead of ending the episode. The default keeps the historical
-        one-strike-per-provider behaviour for callers with their own short
-        budgets (memory loop, planner).
+        instead of ending the episode. The default is ONE strike per provider
+        for callers with their own short budgets (memory loop, planner): no
+        sleeps, no orphaned retry work after the caller's deadline.
+
+        ``deadline`` (monotonic) is the caller's wall-clock budget; the chain
+        stops striking once it passes instead of continuing inside a worker
+        thread the caller has already abandoned.
         """
         providers = list(self._active_providers()[:self.max_attempts])
+        if not providers:
+            raise ProviderError(
+                "no active provider: every rung is disabled or unmatched; enable a rung through /providers or the env flags",
+                category="unavailable",
+                retryable=True,
+            )
         if patient:
-            return self._complete_patient(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice)
-        if self.strategy_selector is not None and self.strategy_selector() == "parallel":
-            return self._complete_parallel(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice)
-        return self._complete_sequential(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice)
+            return self._complete_patient(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice, deadline=deadline)
+        return self._complete_sequential(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice, deadline=deadline)
 
     # -- non-patient path (memory loop, planner, any short-budget caller) ------
 
-    def _complete_sequential(self, providers: list[LLMProvider], messages: Sequence[Message], *, max_tokens: int, tools: Sequence[ToolSchema], tool_choice: dict[str, Any] | None = None) -> ModelTurn:
+    def _complete_sequential(self, providers: list[LLMProvider], messages: Sequence[Message], *, max_tokens: int, tools: Sequence[ToolSchema], tool_choice: dict[str, Any] | None = None, deadline: float | None = None) -> ModelTurn:
+        """One strike per provider, no sleeps: the short-budget callers' contract.
+
+        The memory loop and the planner bound this call with their own deadline
+        and abandon the worker thread when it passes; grouped retries with
+        5/10/15s sleeps here would keep striking providers (and mutating
+        cooldown state) long after the caller stopped listening. Retry depth
+        belongs to the patient cycle alone.
+        """
         failures: list[str] = []
         model_seconds = 0.0
         candidates: list[LLMProvider] = []
@@ -435,113 +473,50 @@ class FallbackProvider:
                 retryable=True,
                 cooldown_seconds=min(blocked.values(), default=MIN_PROVIDER_COOLDOWN_SECONDS),
             )
-        attempts = max(1, self.attempts_per_provider)
-        waits = self._normalised_waits(attempts)
-        for _position, provider in enumerate(candidates):
+        attempts_made = 0
+        for provider in candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                failures.append("chain[deadline]: the caller's budget passed before the next strike")
+                break
             name = self._name(provider)
-            for attempt in range(1, attempts + 1):
-                if attempt > 1:
-                    wait = waits[attempt - 2]
-                    if wait > 0:
-                        time.sleep(wait)
-                self._log("fallback_attempt", {"provider": name, "attempt": attempt, "attempts": attempts})
-                try:
-                    strike_started = time.monotonic()
-                    result = self._strike(provider, messages, max_tokens=max_tokens, tools=tools, timeout_seconds=None, tool_choice=tool_choice)
-                    model_seconds += max(0.0, time.monotonic() - strike_started)
-                    result.model_seconds = model_seconds
-                    self._record_selection(name, attempt, attempts, result, max_tokens)
-                    if attempt > 1:
-                        # A retry that answers is the one outcome no other durable
-                        # event records: ``fallback_failure`` is durable but says
-                        # nothing about the recovery, and the successful selection
-                        # below is indistinguishable from a first-strike answer.
-                        self._log("fallback_retry_recovered", {"provider": name, "attempt": attempt, "attempts": attempts, "prior_failures": list(failures)})
-                    self._clear_cooldown(name)
-                    return result
-                except ProviderError as exc:
-                    failures.append(f"{name}[{exc.category}]: {exc}")
-                    self._log("fallback_failure", {"provider": name, "category": exc.category, "retryable": exc.retryable, "cooldown_seconds": exc.cooldown_seconds, "attempt": attempt, "error": str(exc)[:500]})
-                    if self._is_fatal(exc):
-                        raise
-                    if attempt < attempts:
-                        continue
-                    self._cool_after_failure(name, exc)
-                except Exception as exc:
-                    failures.append(f"{name}[unexpected]: {exc}")
-                    self._log("fallback_failure", {"provider": name, "category": "unexpected", "retryable": True, "attempt": attempt, "error": str(exc)[:500]})
-                    break
+            self._log("fallback_attempt", {"provider": name, "attempt": 1, "attempts": 1})
+            try:
+                strike_started = time.monotonic()
+                result = self._strike(provider, messages, max_tokens=max_tokens, tools=tools, timeout_seconds=None, tool_choice=tool_choice)
+                model_seconds += max(0.0, time.monotonic() - strike_started)
+                result.model_seconds = model_seconds
+                attempts_made += 1
+                self._record_selection(name, 1, 1, result, max_tokens, model=str(getattr(provider, "model", "")))
+                self._clear_cooldown(name)
+                return result
+            except ProviderError as exc:
+                attempts_made += 1
+                failures.append(f"{name}[{exc.category}]: {exc}")
+                self._log("fallback_failure", self._failure_payload(name, provider, exc, attempt=1))
+                if self._is_fatal(exc):
+                    raise
+                # One strike, then cool and move on -- retryable or not: a
+                # non-retryable fault (billing, prompt_too_long) answers
+                # identically on a second strike, so it must not get one.
+                self._cool_after_failure(name, exc)
+            except Exception as exc:
+                attempts_made += 1
+                failures.append(f"{name}[unexpected]: {exc}")
+                self._log("fallback_failure", {"provider": name, "category": "unexpected", "retryable": True, "attempt": 1, "error": str(exc)[:500]})
+                # An unclassified failure is still a provider-local failure:
+                # cool the rung so the next call does not re-elect it at once.
+                self._cool_after_failure(name, ProviderError(str(exc)[:300], category="server", retryable=True))
         blocked_remaining = self._blocked_remaining()
-        message = f"all providers failed after {len(candidates)} attempts: {'; '.join(failures)}"
+        message = f"all providers failed after {attempts_made} attempts: {'; '.join(failures)}"
         if blocked_remaining:
             message += f" | blocked_until={blocked_remaining}"
         # The earliest remaining cooldown is when the chain can answer again;
         # the latest would over-sleep every provider that recovered sooner.
         raise ProviderError(message, category="unavailable", retryable=True, cooldown_seconds=min(blocked_remaining.values(), default=0.0))
 
-    # -- non-patient parallel path (latency-optimized: strike every unblocked rung concurrently) ----
-
-    def _complete_parallel(self, providers: list[LLMProvider], messages: Sequence[Message], *, max_tokens: int, tools: Sequence[ToolSchema], tool_choice: dict[str, Any] | None = None) -> ModelTurn:
-        """Strike every unblocked provider at once; answer with the first success.
-
-        Wall-clock is the fastest answering rung instead of the sum of every
-        failing one. Failures are cooled and each successful selection is
-        journaled under the same lock; the whole call returns as soon as any
-        provider answers. When no provider answers, the call raises the same
-        terminal error the sequential path raises so reactor failure
-        classification is unchanged.
-        """
-        candidates = [provider for provider in providers if not self._is_blocked(self._name(provider))]
-        if not candidates:
-            # Delegate to the sequential path so the "all providers failed after 0 attempts"
-            # terminal text stays load-bearing for reactor failure classification.
-            return self._complete_sequential(providers, messages, max_tokens=max_tokens, tools=tools, tool_choice=tool_choice)
-
-        successes: list[ModelTurn] = []
-        failures: list[str] = []
-        lock = threading.Lock()
-        answered = threading.Event()
-
-        def strike(position: int, provider: LLMProvider) -> None:
-            name = self._name(provider)
-            timeout = self._attempt_timeout(provider)
-            try:
-                strike_started = time.monotonic()
-                result = self._strike(provider, messages, max_tokens=max_tokens, tools=tools, timeout_seconds=timeout, tool_choice=tool_choice)
-                result.model_seconds = max(0.0, time.monotonic() - strike_started)
-                with lock:
-                    self._record_selection(name, position + 1, len(candidates), result, max_tokens)
-                    self._clear_cooldown(name)
-                    if not answered.is_set():
-                        successes.append(result)
-                        answered.set()
-            except ProviderError as exc:
-                with lock:
-                    failures.append(f"{name}[{exc.category}]: {exc}")
-                self._cool_after_failure(name, exc)
-                self._log("fallback_failure", {"provider": name, "category": exc.category, "retryable": exc.retryable, "cooldown_seconds": exc.cooldown_seconds, "attempt": position + 1, "error": str(exc)[:500]})
-            except Exception as exc:
-                with lock:
-                    failures.append(f"{name}[unexpected]: {exc}")
-                self._log("fallback_failure", {"provider": name, "category": "unexpected", "retryable": True, "attempt": position + 1, "error": str(exc)[:500]})
-
-        with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
-            futures = [pool.submit(strike, index, provider) for index, provider in enumerate(candidates)]
-            for future in as_completed(futures):
-                future.result()  # surface any error raised inside strike itself
-
-        if successes:
-            return successes[0]
-
-        blocked_remaining = self._blocked_remaining()
-        message = f"all providers failed after {len(candidates)} attempts: {'; '.join(failures)}"
-        if blocked_remaining:
-            message += f" | blocked_until={blocked_remaining}"
-        raise ProviderError(message, category="unavailable", retryable=True, cooldown_seconds=min(blocked_remaining.values(), default=0.0))
-
     # -- patient path (ReAct: wait the network out, never end the episode) -----
 
-    def _complete_patient(self, providers: list[LLMProvider], messages: Sequence[Message], *, max_tokens: int, tools: Sequence[ToolSchema], tool_choice: dict[str, Any] | None = None) -> ModelTurn:
+    def _complete_patient(self, providers: list[LLMProvider], messages: Sequence[Message], *, max_tokens: int, tools: Sequence[ToolSchema], tool_choice: dict[str, Any] | None = None, deadline: float | None = None) -> ModelTurn:
         """Owner's retry scheme.
 
         One provider at a time, ``attempts_per_provider`` grouped strikes with
@@ -555,7 +530,10 @@ class FallbackProvider:
         failures: list[str] = []
         attempts = max(1, self.attempts_per_provider)
         waits = self._normalised_waits(attempts)
-        deadline = None if self.call_deadline_seconds <= 0 else time.monotonic() + self.call_deadline_seconds
+        own_deadline = None if self.call_deadline_seconds <= 0 else time.monotonic() + self.call_deadline_seconds
+        if deadline is not None:
+            own_deadline = deadline if own_deadline is None else min(own_deadline, deadline)
+        deadline = own_deadline
         model_seconds = 0.0
         passes = 0
         while True:
@@ -579,23 +557,30 @@ class FallbackProvider:
                         result = self._strike(provider, messages, max_tokens=max_tokens, tools=tools, timeout_seconds=timeout, tool_choice=tool_choice)
                         model_seconds += max(0.0, time.monotonic() - strike_started)
                         result.model_seconds = model_seconds
-                        self._record_selection(name, attempt + 1, attempts, result, max_tokens)
+                        self._record_selection(name, attempt + 1, attempts, result, max_tokens, model=str(getattr(provider, "model", "")))
                         if attempt or passes > 1:
                             self._log("fallback_retry_recovered", {"provider": name, "attempt": attempt + 1, "attempts": attempts, "pass": passes, "prior_failures": list(failures)})
                         self._clear_cooldown(name)
                         return result
                     except ProviderError as exc:
                         failures.append(f"{name}[{exc.category}]: {exc}")
-                        self._log("fallback_failure", {"provider": name, "category": exc.category, "retryable": exc.retryable, "cooldown_seconds": exc.cooldown_seconds, "attempt": attempt + 1, "pass": passes, "error": str(exc)[:500]})
+                        self._log("fallback_failure", self._failure_payload(name, provider, exc, attempt=attempt + 1, **{"pass": passes}))
                         if self._is_fatal(exc):
                             raise
+                        if not exc.retryable:
+                            # A non-retryable provider-local fault (billing,
+                            # model_missing, prompt_too_long, invalid_response)
+                            # answers identically on every grouped strike: one
+                            # strike, lock with the category floor, move on.
+                            self._block_provider(name, exc)
+                            break
                         if attempt + 1 >= attempts:
                             self._block_provider(name, exc)
                     except Exception as exc:
                         failures.append(f"{name}[unexpected]: {exc}")
                         self._log("fallback_failure", {"provider": name, "category": "unexpected", "retryable": True, "attempt": attempt + 1, "pass": passes, "error": str(exc)[:500]})
-                        if attempt + 1 >= attempts:
-                            self._block_provider(name)
+                        self._block_provider(name)
+                        break
             if attempts_made == 0:
                 # Nothing was even tried: the whole chain sits in a cooldown.
                 # "Every provider is in cooldown" is a statement about WHEN the
@@ -613,7 +598,27 @@ class FallbackProvider:
                 break
         return self._raise_chain_dead(passes, failures, None)
 
-    def _record_selection(self, name: str, attempt: int, attempts: int, result: ModelTurn, max_tokens: int) -> None:
+    @staticmethod
+    def _failure_payload(name: str, provider: object, exc: ProviderError, **extra: object) -> dict[str, object]:
+        """Diagnostic payload for a failed strike, including spent tokens/cost."""
+        payload: dict[str, object] = {
+            "provider": name,
+            "model": str(getattr(provider, "model", "")),
+            "paid": name in PAID_PROVIDER_NAMES,
+            "category": exc.category,
+            "retryable": exc.retryable,
+            "cooldown_seconds": exc.cooldown_seconds,
+            "error": str(exc)[:500],
+            **extra,
+        }
+        usage = getattr(exc, "usage", None)
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "cached_tokens", "total_tokens", "cost_usd"):
+                if key in usage:
+                    payload[key] = usage[key]
+        return payload
+
+    def _record_selection(self, name: str, attempt: int, attempts: int, result: ModelTurn, max_tokens: int, *, model: str = "") -> None:
         """Journal a successful strike, including a cut-off reply.
 
         ``max_tokens`` travels here as the *requested* ceiling, which is not
@@ -625,18 +630,29 @@ class FallbackProvider:
         ``text_chars`` 0 while the planner had asked for 16384, and no record said
         how far apart those two numbers were, so the operator instruction to
         raise the knob could neither be confirmed nor refuted.
+
+        Token/cost/cache fields ride the same event: the store's provider-event
+        sink persists them to ``llm_usage`` for the usage counter while keeping
+        ``fallback_selected`` itself out of the durable event log.
         """
         self._log(
             "fallback_selected",
             {
                 "provider": name,
+                "model": model,
+                "paid": name in PAID_PROVIDER_NAMES,
+                "outcome": "selected",
                 "attempt": attempt,
                 "attempts": attempts,
+                "prompt_tokens": result.prompt_tokens,
                 "completion_tokens": result.completion_tokens,
+                "cached_tokens": result.cached_tokens,
+                "total_tokens": result.total_tokens,
+                "cost_tokens": result.total_tokens,
+                "cost_usd": result.cost_usd,
                 "finish_reason": result.finish_reason,
                 "requested_max_tokens": max_tokens,
                 "reasoning_chars": len(result.reasoning_content),
-                "cost_tokens": result.total_tokens,
                 "latency_seconds": result.model_seconds,
             },
         )
@@ -710,9 +726,8 @@ class FallbackProvider:
         repeats without an answer in between escalates (``_escalated_cooldown``),
         so the plate a failing rung occupies keeps growing.
         """
-        if exc.retryable or exc.category in {"invalid_response", "billing"}:
-            floor = BILLING_PROVIDER_COOLDOWN_SECONDS if exc.category == "billing" else MIN_PROVIDER_COOLDOWN_SECONDS
-            cooldown = max(max(0.0, exc.cooldown_seconds), floor)
+        with self._state_lock:
+            cooldown = max(max(0.0, exc.cooldown_seconds), cooldown_floor_for(exc.category))
             if not exc.cooldown_explicit:
                 cooldown = self._escalated_cooldown(name, cooldown)
             blocked = self._blocked_until if self._blocked_until is not None else {}
@@ -727,23 +742,42 @@ class FallbackProvider:
         UTC day) wins -- even when it is shorter than the default, which is the
         owner's "his 10 seconds" rule.
         """
-        if exc is not None and exc.cooldown_explicit and exc.cooldown_seconds > 0:
-            cooldown = float(exc.cooldown_seconds)
-        else:
-            # Not a value the provider stated, so a rung that keeps failing its
-            # grouped strikes is benched longer each time instead of returning to
-            # the top of the next call.
-            cooldown = self._escalated_cooldown(name, max(0.0, self.provider_block_seconds))
-        blocked = self._blocked_until if self._blocked_until is not None else {}
-        blocked[name] = time.time() + cooldown
-        self._save_state()
+        with self._state_lock:
+            if exc is not None and exc.cooldown_explicit and exc.cooldown_seconds > 0:
+                cooldown = float(exc.cooldown_seconds)
+            else:
+                # Not a value the provider stated, so a rung that keeps failing
+                # its grouped strikes is benched longer each time instead of
+                # returning to the top of the next call. The category floor is
+                # the SAME table the sequential path reads: a broke rung locks
+                # for half an hour in both cycles, not five minutes in one.
+                base = max(0.0, self.provider_block_seconds)
+                if exc is not None:
+                    base = max(base, cooldown_floor_for(exc.category), max(0.0, exc.cooldown_seconds))
+                cooldown = self._escalated_cooldown(name, base)
+            blocked = self._blocked_until if self._blocked_until is not None else {}
+            blocked[name] = time.time() + cooldown
+            self._save_state()
         self._log("fallback_provider_blocked", {"provider": name, "cooldown_seconds": round(cooldown, 1), "stated_by_provider": bool(exc is not None and exc.cooldown_explicit)})
         return cooldown
 
     def _attempt_timeout(self, provider: LLMProvider) -> float:
-        """Per-attempt budget: idle silence for a streamer, the whole wait otherwise."""
+        """Per-attempt budget: idle silence for a streamer, the whole wait otherwise.
+
+        The rung's own calibration wins where it has one: a streamer's
+        ``chunk_timeout_seconds`` (the operator's silence budget for reasoning
+        models) is used as-is, and a non-streamer's ``timeout_seconds`` caps the
+        global whole-wait budget. Overriding both with the global numbers made
+        every per-rung env knob dead on the ReAct path.
+        """
         if getattr(provider, "streams", False):
+            own_idle = getattr(provider, "chunk_timeout_seconds", None)
+            if isinstance(own_idle, (int, float)) and own_idle > 0:
+                return float(own_idle)
             return self.stream_idle_seconds
+        own = getattr(provider, "timeout_seconds", None)
+        if isinstance(own, (int, float)) and own > 0:
+            return min(self.attempt_timeout_seconds, float(own))
         return self.attempt_timeout_seconds
 
     def _pulse_sleep(self, seconds: float, deadline: float | None) -> bool:

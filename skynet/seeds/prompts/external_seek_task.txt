@@ -1,0 +1,1 @@
+Take one question about durable autonomous agents -- self-improvement, memory, checkpoint and restore, tool safety -- to an external source (a paper, a repository, a page), and record a cited, bounded finding.

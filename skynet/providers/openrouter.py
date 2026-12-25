@@ -7,10 +7,10 @@ from collections.abc import Sequence
 from typing import Any
 from urllib import error, request
 
-from ..models import ModelTurn, ToolCall
-from ..provider import Message, ToolSchema
-from .errors import ProviderError, tool_arguments
-from .openai_compatible import OpenAICompatibleProvider, _as_finish_reason, _as_int, _looks_like_reasoning_leak, _retry_after_seconds
+from skynet.core.models import ModelTurn, ToolCall
+from skynet.providers.errors import ProviderError, tool_arguments
+from skynet.providers.openai_compatible import OpenAICompatibleProvider, _as_finish_reason, _as_float, _as_int, _looks_like_reasoning_leak
+from skynet.providers.provider import Message, ToolSchema
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
@@ -111,35 +111,17 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         idle = max(0.1, idle_seconds) if idle_seconds is not None else self.chunk_timeout_seconds
         deadline = None if self.stream_deadline_seconds is None else time.monotonic() + self.stream_deadline_seconds
         try:
-            with request.urlopen(req, timeout=self.timeout_seconds) as response:
+            with self._urlopen(req, timeout=self.timeout_seconds) as response:
                 self._set_chunk_timeout(response, idle_seconds=idle, deadline=deadline)
                 return self._parse_sse(response, idle_seconds=idle, deadline=deadline)
         except error.HTTPError as exc:
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:2000]
-            except OSError:
-                detail = "response body unavailable"
-            category, retryable, cooldown = self._classify_status(exc.code, detail)
-            explicit = category == "quota"
-            retry_after = _retry_after_seconds(exc)
-            if retry_after is not None:
-                cooldown, explicit = retry_after, True
-            raise ProviderError(
-                f"openrouter request failed: HTTP {exc.code}: {detail}",
-                category=category,
-                retryable=retryable,
-                cooldown_seconds=cooldown,
-                cooldown_explicit=explicit,
-                provider=self.name,
-                model=self.model,
-                http_status=exc.code,
-            ) from exc
+            raise self._http_error(exc, label="openrouter") from exc
         except (error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise ProviderError(
                 f"openrouter request failed: {exc}",
                 category="network",
                 retryable=True,
-                cooldown_seconds=2.0,
+                cooldown_seconds=self.network_cooldown_seconds,
                 provider=self.name,
                 model=self.model,
             ) from exc
@@ -152,6 +134,7 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         prompt_tokens = 0
         completion_tokens = 0
         cached_tokens = 0
+        cost_usd = 0.0
         finish_reason: str | None = None
         saw_done = False
         try:
@@ -168,6 +151,11 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
+                if not data:
+                    # ``data:`` (an empty SSE field) is a keepalive, not a
+                    # chunk; skip it instead of feeding ``""`` to json.loads
+                    # and turning a legal keepalive into a fatal error.
+                    continue
                 if data == "[DONE]":
                     saw_done = True
                     break
@@ -175,6 +163,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                     chunk = json.loads(data)
                 except json.JSONDecodeError as exc:
                     raise ProviderError("openrouter returned malformed SSE JSON", category="invalid_response", provider=self.name, model=self.model) from exc
+                if not isinstance(chunk, dict):
+                    # ``data: []`` / ``data: null`` is not a completion chunk;
+                    # .get on it raised an uncaught AttributeError.
+                    raise ProviderError("openrouter returned a non-object SSE chunk", category="invalid_response", provider=self.name, model=self.model)
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                     if isinstance(usage, dict):
@@ -186,14 +178,19 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                         details = usage.get("prompt_tokens_details")
                         details = details if isinstance(details, dict) else {}
                         cached_tokens = _as_int(details.get("cached_tokens", usage.get("cache_read_input_tokens", 0)))
+                        cost_usd = _as_float(usage.get("cost", 0))
                 choices = chunk.get("choices") or []
                 for choice in choices:
+                    if not isinstance(choice, dict):
+                        raise ProviderError("openrouter returned a malformed SSE choice", category="invalid_response", provider=self.name, model=self.model)
                     # The stop reason arrives on the final content chunk, and
                     # the stream can still carry a later usage-only chunk.
                     reason = _as_finish_reason(choice.get("finish_reason"))
                     if reason is not None:
                         finish_reason = reason
                     delta = choice.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        delta = {}
                     content = delta.get("content")
                     if isinstance(content, str) and content:
                         text_parts.append(content)
@@ -241,10 +238,17 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                 "openrouter SSE stream timed out waiting for completion",
                 category="network",
                 retryable=True,
-                cooldown_seconds=2.0,
+                cooldown_seconds=self.network_cooldown_seconds,
                 provider=self.name,
                 model=self.model,
             ) from exc
+        usage_info = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "total_tokens": usage_tokens or prompt_tokens + completion_tokens,
+            "cost_usd": cost_usd,
+        }
         if not saw_done and finish_reason is None:
             # A stream is terminated by *either* protocol terminator: the
             # ``[DONE]`` sentinel or a terminal ``finish_reason``. Requiring the
@@ -259,17 +263,38 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                 "openrouter SSE stream ended before [DONE]",
                 category="network",
                 retryable=True,
-                cooldown_seconds=2.0,
+                cooldown_seconds=self.network_cooldown_seconds,
                 provider=self.name,
                 model=self.model,
+                usage=usage_info,
             )
         try:
-            calls = [ToolCall(tool_name=item["name"], arguments=tool_arguments(json.loads(item["arguments"] or "{}")), call_id=item["id"]) for item in tool_calls.values()]
+            # Same contract as the non-streaming base parser: empty arguments
+            # are a malformed tool call, not an implicit {}.
+            calls = [ToolCall(tool_name=item["name"], arguments=tool_arguments(json.loads(item["arguments"])), call_id=item["id"]) for item in tool_calls.values()]
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise ProviderError("openrouter returned malformed streamed tool call", category="invalid_response", provider=self.name, model=self.model) from exc
+            raise ProviderError(
+                "openrouter returned malformed streamed tool call",
+                category="invalid_response",
+                provider=self.name,
+                model=self.model,
+                usage=usage_info,
+            ) from exc
         text = "".join(text_parts)
         reasoning_content = "".join(reasoning_parts)
-        if finish_reason == "length" and not text.strip() and not calls:
+        if finish_reason == "error":
+            # Parity with the base parser: an aborted generation is a
+            # provider-local quality failure, never a successful turn.
+            raise ProviderError(
+                "openrouter aborted the generation (finish_reason=error)",
+                category="response_quality",
+                retryable=True,
+                cooldown_seconds=self.network_cooldown_seconds,
+                provider=self.name,
+                model=self.model,
+                usage=usage_info,
+            )
+        if finish_reason in {"length", "model_length"} and not text.strip() and not calls:
             # The same guard as the OpenAI-compatible path: a ceiling stop with
             # no visible content is a provider failure, not an answer. Measured
             # on the live run: this provider stopped at completion_tokens 2240
@@ -278,20 +303,22 @@ class OpenRouterProvider(OpenAICompatibleProvider):
                 "openrouter stopped at the output ceiling with no visible content",
                 category="response_quality",
                 retryable=True,
-                cooldown_seconds=2.0,
+                cooldown_seconds=self.network_cooldown_seconds,
                 provider=self.name,
                 model=self.model,
+                usage=usage_info,
             )
         if self.reject_reasoning_leakage and not calls and _looks_like_reasoning_leak(text, reasoning_content):
             raise ProviderError(
                 "openrouter returned reasoning leakage instead of a final response",
                 category="response_quality",
                 retryable=True,
-                cooldown_seconds=2.0,
+                cooldown_seconds=self.network_cooldown_seconds,
                 provider=self.name,
                 model=self.model,
+                usage=usage_info,
             )
-        return ModelTurn(text=text, reasoning_content=reasoning_content, tool_calls=calls, usage_tokens=usage_tokens, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cached_tokens=cached_tokens, finish_reason=finish_reason)
+        return ModelTurn(text=text, reasoning_content=reasoning_content, tool_calls=calls, usage_tokens=usage_tokens, prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, cached_tokens=cached_tokens, cost_usd=cost_usd, finish_reason=finish_reason)
 
     def _read_timeout(self, idle_seconds: float, deadline: float | None) -> float:
         timeout = idle_seconds

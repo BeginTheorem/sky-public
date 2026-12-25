@@ -11,15 +11,20 @@ import sys
 import tarfile
 import tempfile
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .git_hygiene import install_git_read_only_environment
-from .models import Budget
-from .time import DISPLAY_TIMEZONE, display_timestamp, utc_now
+from skynet.core import prompts
+from skynet.core.chat import open_owner_messages
+from skynet.core.git_hygiene import install_git_read_only_environment
+from skynet.core.time import DISPLAY_TIMEZONE, display_timestamp, utc_now
+
+# Bounded control-plane calls: a hung systemctl must not wedge the CLI forever.
+SYSTEMCTL_TIMEOUT_SECONDS = 30.0
 
 
 class UTCLogFormatter(logging.Formatter):
@@ -35,21 +40,21 @@ class UTCLogFormatter(logging.Formatter):
 def _log_format(timezone_name: str) -> str:
     """Build the log line format with the configured timezone label."""
     return f"%(asctime)s [{timezone_name}] [%(levelname)s] %(name)s: %(message)s"
-from .checkpoints import CheckpointError, CheckpointManager
-from .finish_tool import FINISH_TOOL_NAME, FinishTool
-from .heartbeat import wake as heartbeat_wake
-from .lock import ProcessLock
-from .mcp import MCPStdioClient, configured_servers, start_mcp_servers
-from .provider import Tool
-from .providers import build_provider
-from .reactor import ReactorConfig, WatchdogTimeout
-from .recovery import RecoveryError
-from .store import StateStore
-from .supervisor import Supervisor
-from .systemctl import systemctl_command
-from .tool_catalog import INVOKE_TOOL_NAME, DescribeTool, InvokeTool
-from .tools import default_tools
-from .watchdog import StaleRunWatchdog
+from skynet.bootstrap import build_tools
+from skynet.config import ConfigurationError
+from skynet.core.checkpoints import CheckpointError, CheckpointManager
+from skynet.core.heartbeat import wake as heartbeat_wake
+from skynet.core.lock import ProcessLock
+from skynet.core.mcp import MCPStdioClient, configured_servers, start_mcp_servers
+from skynet.core.reactor import WatchdogTimeout
+from skynet.core.recovery import RecoveryError
+from skynet.core.state_backup import backup_state, restore_state
+from skynet.core.store import StateStore, schema_health
+from skynet.core.supervisor import Supervisor
+from skynet.core.systemctl import systemctl_command
+from skynet.core.watchdog import StaleRunWatchdog
+from skynet.providers import build_provider
+from skynet.runtime import AgentSpec
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--once", action="store_true", help="run one tick and exit")
     parser.add_argument("--interval", type=float, default=60.0, help="seconds between ticks")
     parser.add_argument("--state", default=os.getenv("SKYNET_STATE", "state/skynet.sqlite3"))
-    parser.add_argument("command", nargs="?", choices=("run", "start", "stop", "reboot", "clean-start", "checkpoint", "rollback", "reconcile", "send", "status", "health", "goals", "inbox", "outbox", "deliver", "memory", "logs", "time", "reset-short-memory", "reset-dispatcher", "forget", "money-boost", "verbose", "metrics", "alerts", "handoff", "clean", "log", "message"), default="run")
+    parser.add_argument("command", nargs="?", choices=("run", "start", "stop", "reboot", "clean-start", "checkpoint", "rollback", "reconcile", "send", "status", "health", "goals", "inbox", "outbox", "deliver", "memory", "logs", "time", "reset-short-memory", "reset-dispatcher", "forget", "money-boost", "verbose", "metrics", "usage", "retro", "alerts", "handoff", "backup", "restore"), default="run")
     parser.add_argument("value", nargs="?")
     parser.add_argument("--kinds", default="", help="comma-separated event kinds to include in `log`")
     parser.add_argument("--tier", choices=("system", "mandatory", "advanced", "verbose"), default="advanced", help="which log tier `logs` reads")
@@ -65,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--service", default=os.getenv("SKYNET_SERVICE", "skynet.service"))
     parser.add_argument("--telegram-service", default=os.getenv("SKYNET_TELEGRAM_SERVICE", "skynet-telegram.service"))
     parser.add_argument("--webui-service", default=os.getenv("SKYNET_WEBUI_SERVICE", "skynet-webui.service"))
-    parser.add_argument("--force", action="store_true", help="stop the service, perform the reset, then restart it")
+    parser.add_argument("--force", action="store_true", help="clean-start: stop the service, reset and restart it; restore: proceed even when the reactor lock is held")
     parser.add_argument("--root", default=os.getenv("SKYNET_ROOT", os.getcwd()))
     parser.add_argument("--timezone", default=os.getenv("SKYNET_DISPLAY_TIMEZONE"), help="IANA timezone for displayed timestamps, e.g. UTC")
     return parser
@@ -76,12 +81,18 @@ def _systemctl_action(action: str, services: list[str]) -> subprocess.CompletedP
     # service, the system bus for a root process, and a raw ``SKYNET_SYSTEMCTL``
     # override for ops/tests. No sudo is ever emitted.
     command = systemctl_command(action, *services)
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        return subprocess.run(command, capture_output=True, text=True, check=False, timeout=SYSTEMCTL_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(
+            command, 124, str(exc.stdout or ""), f"systemctl {action} timed out after {SYSTEMCTL_TIMEOUT_SECONDS:g}s"
+        )
 
 
-def _clean_start_command(state_path: str, service: str, telegram_service: str, webui_service: str) -> int:
+def _clean_start_command(state_path: str, service: str, telegram_service: str, webui_service: str, root: str | None = None) -> int:
     state = Path(state_path)
     state_dir = state.parent
+    runtime_root = Path(root) if root else (state_dir.parent if state_dir.name == "state" else Path.cwd())
     services = [service, telegram_service, webui_service]
     stopped = _systemctl_action("stop", services)
     if stopped.returncode:
@@ -100,7 +111,10 @@ def _clean_start_command(state_path: str, service: str, telegram_service: str, w
         state.name, f"{state.name}-wal", f"{state.name}-shm", "runtime.jsonl",
         "provider-fallback.json", "checkpoint.json", "reboot-guard.json",
         "runtime-backup.json", "self-improvement-proposals.json", "money-boost.json",
+        "owner-park.json",
         "skynet.lock",
+        "backups", "telegram-seen.json", "telegram-receipts.json", "telegram-offset.json",
+        "webui-apply.json",
     ):
         target = state_dir / name
         if target.is_dir():
@@ -108,6 +122,7 @@ def _clean_start_command(state_path: str, service: str, telegram_service: str, w
             shutil.rmtree(target)
         else:
             target.unlink(missing_ok=True)
+    prompts.reset_runtime_files(runtime_root)
     store = StateStore(state)
     store.close()
     enabled = _systemctl_action("enable", services)
@@ -120,6 +135,22 @@ def _clean_start_command(state_path: str, service: str, telegram_service: str, w
         return started.returncode
     print(json.dumps({"started": services, "state": str(state), "archive": str(archive_path)}, ensure_ascii=False))
     return 0
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    """Replace a small state JSON file atomically and durably."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _runtime_env_value(root: str, name: str) -> str:
@@ -152,18 +183,7 @@ def _money_boost_command(value: str | None, root: str, state_path: str) -> int:
         print(json.dumps({"money_boost": enabled, "openrouter_configured": configured, "state_path": str(path)}, ensure_ascii=False))
         return 0
     target = value == "on"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"enabled": target}, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _write_json_atomic(path, {"enabled": target})
     # The running FallbackProvider re-reads this file through
     # active_chain_names() on every call, so no service restart is needed:
     # toggling money-boost is genuinely hot in both directions.
@@ -186,18 +206,7 @@ def _verbose_command(value: str | None, state_path: str) -> int:
         print(json.dumps({"verbose": enabled, "state_path": str(path)}, ensure_ascii=False))
         return 0
     target = value == "on"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"enabled": target}, stream)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _write_json_atomic(path, {"enabled": target})
     # The running service reads this file (SKYNET_VERBOSE_PROVIDER remains the
     # runtime override), so the toggle is hot and no service restart is issued.
     print(json.dumps({
@@ -227,9 +236,9 @@ def _logs_command(store: StateStore, args: argparse.Namespace) -> int:
     state_dir = Path(args.state).parent
     if tier == "mandatory":
         limit = _logs_limit(args, 5, 1, 100)
-        from . import reporting
+        from skynet.core import reporting
         rendered = reporting.render_recent(store, limit)
-        print(rendered if isinstance(rendered, str) else "\n".join(str(line) for line in rendered))
+        print("\n".join(str(line) for line in rendered))
         return 0
     if tier == "system":
         limit = _logs_limit(args, 20, 1, 250)
@@ -310,7 +319,7 @@ def _stop_event() -> threading.Event:
 def _mcp_config() -> dict[str, list[str]]:
     """Build the MCP server map from SKYNET_MCP_<NAME>_COMMAND.
 
-    The scan lives in ``skynet.mcp.configured_servers`` so the status card can ask the same
+    The scan lives in ``skynet.core.mcp.configured_servers`` so the status card can ask the same
     question without importing this entry point: a sensor the config parked (``_DISABLED=1``)
     must not be reported as a missing sense.
     """
@@ -336,7 +345,7 @@ def _drain_outbox(store: StateStore, target: str) -> None:
     try:
         if not store.pending_outbox(limit=1):
             return
-        from .outbox import deliver_to_jsonl
+        from skynet.clients.common.outbox import deliver_to_jsonl
         delivered = deliver_to_jsonl(store, target)
         if delivered:
             store.append_event("outbox_delivered", {"count": delivered, "target": target})
@@ -424,9 +433,7 @@ def _reset_command(args: argparse.Namespace) -> int:
                 print(restarted.stderr.strip() or f"failed to restart {args.service}", file=sys.stderr)
 
 
-def main() -> int:
-    args = build_parser().parse_args()
-    timezone_name = args.timezone or DISPLAY_TIMEZONE
+def _configure_logging(timezone_name: str) -> None:
     log_format = _log_format(timezone_name)
     logging.basicConfig(
         level=os.getenv("SKYNET_LOG_LEVEL", "INFO"),
@@ -435,255 +442,306 @@ def main() -> int:
     )
     for handler in logging.getLogger().handlers:
         handler.setFormatter(UTCLogFormatter(log_format, "%Y-%m-%dT%H:%M:%S", timezone_name))
-    # Every CLI verb may run git (checkpoint, rollback, reconcile, clean-start), so the
-    # read-only default is installed here too, not only in the service's supervisor.start.
-    install_git_read_only_environment()
-    if args.command == "money-boost":
-        return _money_boost_command(args.value, args.root, args.state)
-    if args.command == "verbose":
-        return _verbose_command(args.value, args.state)
-    if args.command == "clean":
-        args.command = "clean-start"
-    if args.command == "log":
-        args.command = "logs"
-    if args.command == "clean-start":
-        return _clean_start_command(args.state, args.service, args.telegram_service, args.webui_service)
-    if args.command in {"start", "stop", "reboot"}:
-        action = "restart" if args.command == "reboot" else args.command
-        services = [args.service, args.telegram_service, args.webui_service]
-        completed = _systemctl_action(action, services)
-        if completed.returncode:
-            print(completed.stderr.strip() or f"systemctl {action} failed", file=sys.stderr)
-            return completed.returncode
-        print(f"{action} requested for {', '.join(services)}")
-        return 0
-    if args.command in {"checkpoint", "rollback"}:
-        manager = CheckpointManager(args.root)
-        try:
-            if args.command == "checkpoint":
-                state_store = StateStore(args.state, read_only=True)
-                try:
-                    state = state_store.state()
-                    tables = {row["name"] for row in state_store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                    required = {"agent_state", "runs", "run_results", "event_log", "inbox", "outbox", "capability_effects", "episode_snapshots", "memory_consolidations", "recovery_reconciliations", "schema_migrations"}
-                    health = {"ok": required <= tables, "checks": {"schema": required <= tables, "state": state.lifecycle.value}}
-                finally:
-                    state_store.close()
-                if not health["ok"]:
-                    print(json.dumps(health, default=str), file=sys.stderr)
-                    return 1
-                print(json.dumps(manager.create(health).as_dict(), default=str))
-                return 0
-            print(json.dumps({"rolled_back_to": manager.rollback()}, default=str))
-            return 0
-        except CheckpointError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-    if args.command in {"reset-short-memory", "reset-dispatcher", "forget"}:
-        return _reset_command(args)
-    if args.command == "time":
-        now = utc_now()
-        print(json.dumps({"utc": now, "display": display_timestamp(now, args.timezone)}, ensure_ascii=False))
-        return 0
-    if args.command != "run":
-        try:
-            store = StateStore(args.state, read_only=args.command in {"status", "health", "goals", "inbox", "outbox", "memory", "logs", "metrics", "alerts", "message"})
-        except (OSError, sqlite3.OperationalError) as exc:
-            print(f"cannot open state database; run this diagnostic through the service account: {exc}", file=sys.stderr)
-            return 1
-        try:
-            if args.command == "send":
-                if not args.value:
-                    raise SystemExit("send requires a message")
-                store.add_inbox_event(str(uuid4()), "user_message", {"text": args.value})
-                print("queued")
-            elif args.command == "reconcile":
-                if not args.value or ":" not in args.value:
-                    raise SystemExit("reconcile requires RUN_ID:CALL_ID")
-                run_id, call_id = args.value.split(":", 1)
-                payload = json.loads(os.getenv("SKYNET_RECONCILIATION_RESULT", "{}"))
-                status = os.getenv("SKYNET_RECONCILIATION_STATUS", "unknown")
-                if status not in {"confirmed", "not_applied", "unknown"}:
-                    raise SystemExit("SKYNET_RECONCILIATION_STATUS must be confirmed, not_applied, or unknown")
-                with store.transaction():
-                    print(json.dumps(store.reconcile_tool_call(run_id, call_id, status, payload)))
-            elif args.command == "status":
-                print(json.dumps(store.state().__dict__ if hasattr(store.state(), "__dict__") else {"lifecycle": store.state().lifecycle.value, "generation": store.state().generation, "active_run_id": store.state().active_run_id, "next_plan": store.state().next_plan}, default=str))
-            elif args.command == "health":
-                state = store.state()
-                tables = {row["name"] for row in store.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                required = {"agent_state", "runs", "run_results", "event_log", "inbox", "outbox", "capability_effects", "episode_snapshots", "memory_consolidations", "recovery_reconciliations", "schema_migrations"}
-                result = {"ok": required <= tables, "checks": {"schema": required <= tables, "state": state.lifecycle.value}}
-                print(json.dumps(result, default=str))
-                return 0 if result["ok"] else 1
-            elif args.command == "goals":
-                print(json.dumps([dict(row) for row in store.connection.execute("SELECT * FROM goals ORDER BY priority DESC")], default=str))
-            elif args.command == "inbox":
-                print(json.dumps(store.pending_inbox(), default=str))
-            elif args.command == "outbox":
-                print(json.dumps(store.pending_outbox(), default=str))
-            elif args.command == "deliver":
-                from .outbox import deliver_to_http, deliver_to_jsonl
-                endpoint = os.getenv("SKYNET_OUTBOX_ENDPOINT", "")
-                if endpoint:
-                    print(json.dumps({"delivered": deliver_to_http(store, endpoint, api_key=os.getenv("SKYNET_OUTBOX_API_KEY", ""))}))
-                else:
-                    target = args.value or os.getenv("SKYNET_OUTBOX", "state/outbox.jsonl")
-                    print(json.dumps({"delivered": deliver_to_jsonl(store, target)}))
-            elif args.command == "memory":
-                # The read-only StateStore deliberately has no memory_store, so
-                # build the search facade directly on the read-only connection.
-                from .memory_store import MemoryStore
-                try:
-                    results = MemoryStore(store.connection).search(args.value or "")
-                except Exception as exc:
-                    print(f"memory search unavailable: {exc}", file=sys.stderr)
-                    return 1
-                print(json.dumps(results, ensure_ascii=False, default=str))
-            elif args.command == "metrics":
-                from . import metrics
-                data = metrics.snapshot(
-                    store,
-                    since_days=_window_days(args.value),
-                    registry_path=Path(args.state).parent / "self-improvement-proposals.json",
-                    state_dir=Path(args.state).parent,
-                )
-                if os.getenv("SKYNET_METRICS_JSON") or (args.value or "").endswith("json"):
-                    print(json.dumps(data, ensure_ascii=False, default=str))
-                else:
-                    print(metrics.format_report(data))
-            elif args.command == "handoff":
-                from .handoff import seed
-                writable = StateStore(args.state)
-                try:
-                    print(json.dumps(seed(writable, root=args.root), ensure_ascii=False, default=str))
-                finally:
-                    writable.close()
-            elif args.command == "alerts":
-                pending = store.pending_alerts(limit=50)
-                recent = store.alerts.recent(limit=50)
-                print(json.dumps({"pending": pending, "recent": recent}, ensure_ascii=False, default=str))
-            elif args.command == "message":
-                # The operator's view of the agent-to-owner channel.
-                pending = store.pending_inbox(limit=50)
-                if not pending:
-                    print("no pending messages")
-                for item in pending:
-                    print(json.dumps(item, ensure_ascii=False, default=str))
-            elif args.command == "logs":
-                return _logs_command(store, args)
-        finally:
-            store.close()
-        return 0
+
+
+def _service_command(args: argparse.Namespace) -> int:
+    action = "restart" if args.command == "reboot" else args.command
+    services = [args.service, args.telegram_service, args.webui_service]
+    completed = _systemctl_action(action, services)
+    if completed.returncode:
+        print(completed.stderr.strip() or f"systemctl {action} failed", file=sys.stderr)
+        return completed.returncode
+    print(f"{action} requested for {', '.join(services)}")
+    return 0
+
+
+def _checkpoint_command(args: argparse.Namespace) -> int:
+    manager = CheckpointManager(args.root)
     try:
-        provider = build_provider()
-    except RuntimeError:
-        logging.getLogger("skynet.cli").exception("provider configuration failed")
+        if args.command == "checkpoint":
+            state_store = StateStore(args.state, read_only=True)
+            try:
+                state = state_store.state()
+                schema = schema_health(state_store.connection)
+                health = {"ok": bool(schema["ok"]), "checks": {"schema": bool(schema["ok"]), "state": state.lifecycle.value}}
+            finally:
+                state_store.close()
+            if not health["ok"]:
+                print(json.dumps(health, default=str), file=sys.stderr)
+                return 1
+            print(json.dumps(manager.create(health).as_dict(), default=str))
+            return 0
+        print(json.dumps({"rolled_back_to": manager.rollback()}, default=str))
+        return 0
+    except CheckpointError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-    config = ReactorConfig(state_path=args.state, self_improvement_root=args.root, wake_interval_seconds=args.interval, budget=Budget(
-        steps=int(os.getenv("SKYNET_MAX_STEPS", "100")),
-        tokens=int(os.getenv("SKYNET_REACT_INPUT_TOKENS", "150000")),
-        seconds=float(os.getenv("SKYNET_MAX_SECONDS", "3600")),
-        output_tokens=int(os.getenv("SKYNET_OUTPUT_TOKENS", "8192")),
-    ), memory_input_tokens=int(os.getenv("SKYNET_MEMORY_INPUT_TOKENS", "50000")),
-        memory_loop_timeout_seconds=float(os.getenv("SKYNET_MEMORY_LOOP_TIMEOUT", "300")),
-        planner_output_tokens=int(os.getenv("SKYNET_PLANNER_OUTPUT_TOKENS", "16384")),
-        run_progress_seconds=float(os.getenv("SKYNET_RUN_PROGRESS_SECONDS", "3600")),
-        transcript_retention_runs=int(os.getenv("SKYNET_TRANSCRIPT_RETENTION_RUNS", "200")),
-        task_giveup_failures=int(os.getenv("SKYNET_TASK_GIVEUP_FAILURES", "3")),
-        restart_failure_limit=int(os.getenv("SKYNET_RESTART_FAILURE_LIMIT", "3")),
-        reboot_window_max_age_seconds=float(os.getenv("SKYNET_REBOOT_WINDOW_MAX_AGE", "86400")),
-        watchdog_timeout_seconds=float(os.getenv("SKYNET_WATCHDOG_SECONDS", "3900")),
-        provider_lockout_threshold=int(os.getenv("SKYNET_PROVIDER_LOCKOUT_THRESHOLD", "3")),
-        provider_lockout_seconds=float(os.getenv("SKYNET_PROVIDER_LOCKOUT_SECONDS", "1800")),
-        livelock_streak_limit=int(os.getenv("SKYNET_LIVELOCK_STREAK_LIMIT", "3")),
-        pinned_memory_limit=int(os.getenv("SKYNET_PINNED_MEMORY_LIMIT", "32")),
-        memory_inject_limit=int(os.getenv("SKYNET_MEMORY_INJECT_LIMIT", "3")),
-        metrics_snapshot_enabled=os.getenv("SKYNET_METRICS_SNAPSHOT", "true").strip().casefold() not in {"0", "false", "no", "off"},
-        planner_epsilon=float(os.getenv("SKYNET_PLANNER_EPSILON", "0.1")),
-        affect_valence_window=int(os.getenv("SKYNET_AFFECT_VALENCE_WINDOW", "20")),
-        affect_valence_tilt_weight=float(os.getenv("SKYNET_AFFECT_VALENCE_TILT_WEIGHT", "0.5")),
-        hypothesis_ttl_days=float(os.getenv("SKYNET_HYPOTHESIS_TTL_DAYS", "30")),
-        cell_scarcity_weight=float(os.getenv("SKYNET_CELL_SCARCITY_WEIGHT", "0.20")),
-        outward_weight=float(os.getenv("SKYNET_OUTWARD_WEIGHT", "0.40")),
-        external_seek_enabled=os.getenv("SKYNET_EXTERNAL_SEEK", "true").strip().casefold() not in {"0", "false", "no", "off"},
-        external_seek_every_generations=int(os.getenv("SKYNET_EXTERNAL_SEEK_EVERY", "4")),
-        external_seek_cooldown_seconds=float(os.getenv("SKYNET_EXTERNAL_SEEK_COOLDOWN", "3600")),
-        # The curated outward agenda rotates instead of draining once: one round leaves per
-        # rotation_hours/len(ROADMAP_TASKS), and its own starvation signal fires when no round
-        # has been handed out for a whole window while the goal is active and nothing is live.
-        roadmap_rotation_hours=float(os.getenv("SKYNET_ROADMAP_ROTATION_HOURS", "48")),
-        roadmap_starvation_hours=float(os.getenv("SKYNET_ROADMAP_STARVATION_HOURS", "24")),
-        fallback_repeat_generations=int(os.getenv("SKYNET_FALLBACK_REPEAT_GENERATIONS", "4")),
-        fallback_repeat_seconds=float(os.getenv("SKYNET_FALLBACK_REPEAT_SECONDS", "900")),
-        # Wall-clock ceiling on the bounded diagnostic (the generation window alone allowed
-        # ~17 instances/day, 29% of an epoch's tokens), the retirement window for stranded
-        # pending work, and the outward-starvation alert threshold.
-        fallback_daily_limit=int(os.getenv("SKYNET_FALLBACK_DAILY_LIMIT", "3")),
-        fallback_daily_window_hours=float(os.getenv("SKYNET_FALLBACK_DAILY_WINDOW_HOURS", "24")),
-        stranded_task_hours=float(os.getenv("SKYNET_STRANDED_TASK_HOURS", "6")),
-        outward_starvation_suppressions=int(os.getenv("SKYNET_OUTWARD_STARVATION_SUPPRESSIONS", "12")),
-        outward_starvation_hours=float(os.getenv("SKYNET_OUTWARD_STARVATION_HOURS", "24")),
-        stall_alert_seconds=float(os.getenv("SKYNET_STALL_ALERT_SECONDS", "3600")),
-        external_seek_min_seconds=float(os.getenv("SKYNET_EXTERNAL_SEEK_MIN_SECONDS", "3600")),
-        criterion_epoch_generations=int(os.getenv("SKYNET_CRITERION_EPOCH_GENERATIONS", "100")),
-        archive_parent_k=int(os.getenv("SKYNET_ARCHIVE_PARENT_K", "2")),
-        archive_parent_lambda=float(os.getenv("SKYNET_ARCHIVE_PARENT_LAMBDA", "10")),
-        archive_parent_alpha0=float(os.getenv("SKYNET_ARCHIVE_PARENT_ALPHA0", "0.5")),
-        max_active_goals=int(os.getenv("SKYNET_MAX_ACTIVE_GOALS", "8")),
-        event_retention_days=int(os.getenv("SKYNET_EVENT_RETENTION_DAYS", "1")),
-        effect_retention_days=int(os.getenv("SKYNET_EFFECT_RETENTION_DAYS", "1")))
-    tools = cast(dict[str, Tool], default_tools())
+
+
+def _backup_command(args: argparse.Namespace) -> int:
+    try:
+        written = backup_state(args.state)
+    except Exception as exc:
+        print(f"backup failed: {exc}", file=sys.stderr)
+        return 1
+    if written is None:
+        print(f"state database not found: {args.state}", file=sys.stderr)
+        return 1
+    print(json.dumps({"backup": str(written)}, ensure_ascii=False))
+    return 0
+
+
+def _restore_command(args: argparse.Namespace) -> int:
+    if not args.value:
+        print("restore requires a backup path as value", file=sys.stderr)
+        return 2
+    try:
+        restored = restore_state(args.value, args.state, force=args.force)
+    except Exception as exc:
+        print(f"restore failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"restored": str(restored)}, ensure_ascii=False))
+    return 0
+
+
+def _time_command(args: argparse.Namespace) -> int:
+    now = utc_now()
+    print(json.dumps({"utc": now, "display": display_timestamp(now, args.timezone)}, ensure_ascii=False))
+    return 0
+
+
+# ── read-only diagnostics ────────────────────────────────────────────────────
+
+
+def _cmd_send(store: StateStore, args: argparse.Namespace) -> int:
+    if not args.value:
+        raise SystemExit("send requires a message")
+    store.add_inbox_event(str(uuid4()), "user_message", {"text": args.value})
+    print("queued")
+    return 0
+
+
+def _cmd_reconcile(store: StateStore, args: argparse.Namespace) -> int:
+    if not args.value or ":" not in args.value:
+        raise SystemExit("reconcile requires RUN_ID:CALL_ID")
+    run_id, call_id = args.value.split(":", 1)
+    payload = json.loads(os.getenv("SKYNET_RECONCILIATION_RESULT", "{}"))
+    status = os.getenv("SKYNET_RECONCILIATION_STATUS", "unknown")
+    if status not in {"confirmed", "not_applied", "unknown"}:
+        raise SystemExit("SKYNET_RECONCILIATION_STATUS must be confirmed, not_applied, or unknown")
+    with store.transaction():
+        print(json.dumps(store.reconcile_tool_call(run_id, call_id, status, payload)))
+    return 0
+
+
+def _cmd_status(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    current = store.state()
+    print(json.dumps({"lifecycle": current.lifecycle.value, "generation": current.generation, "active_run_id": current.active_run_id, "next_plan": current.next_plan}, default=str))
+    return 0
+
+
+def _cmd_health(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    state = store.state()
+    schema = schema_health(store.connection)
+    result = {"ok": bool(schema["ok"]), "checks": {"schema": bool(schema["ok"]), "state": state.lifecycle.value}, "missing_tables": schema.get("missing", [])}
+    print(json.dumps(result, default=str))
+    return 0 if result["ok"] else 1
+
+
+def _cmd_goals(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    print(json.dumps([dict(row) for row in store.connection.execute("SELECT * FROM goals ORDER BY priority DESC")], default=str))
+    return 0
+
+
+def _cmd_inbox(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    print(json.dumps(open_owner_messages(store.connection, limit=50), ensure_ascii=False, default=str))
+    return 0
+
+
+def _cmd_outbox(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    print(json.dumps(store.pending_outbox(), default=str))
+    return 0
+
+
+def _cmd_deliver(store: StateStore, args: argparse.Namespace) -> int:
+    from skynet.clients.common.outbox import deliver_to_http, deliver_to_jsonl
+
+    endpoint = os.getenv("SKYNET_OUTBOX_ENDPOINT", "")
+    if endpoint:
+        print(json.dumps({"delivered": deliver_to_http(store, endpoint, api_key=os.getenv("SKYNET_OUTBOX_API_KEY", ""))}))
+        return 0
+    target = args.value or os.getenv("SKYNET_OUTBOX") or str(Path(os.getenv("SKYNET_STATE", "state/skynet.sqlite3")).parent / "outbox.jsonl")
+    print(json.dumps({"delivered": deliver_to_jsonl(store, target)}))
+    return 0
+
+
+def _cmd_memory(store: StateStore, args: argparse.Namespace) -> int:
+    # The read-only StateStore deliberately has no memory_store, so
+    # build the search facade directly on the read-only connection.
+    from skynet.core.memory_store import MemoryStore
+
+    try:
+        results = MemoryStore(store.connection).search(args.value or "")
+    except Exception as exc:
+        print(f"memory search unavailable: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(results, ensure_ascii=False, default=str))
+    return 0
+
+
+def _cmd_metrics(store: StateStore, args: argparse.Namespace) -> int:
+    from skynet.core import metrics
+
+    data = metrics.snapshot(
+        store,
+        since_days=_window_days(args.value),
+        registry_path=Path(args.state).parent / "self-improvement-proposals.json",
+        state_dir=Path(args.state).parent,
+    )
+    if os.getenv("SKYNET_METRICS_JSON") or (args.value or "").endswith("json"):
+        print(json.dumps(data, ensure_ascii=False, default=str))
+    else:
+        print(metrics.format_report(data))
+    return 0
+
+
+def _cmd_usage(store: StateStore, args: argparse.Namespace) -> int:
+    from skynet.core import metrics
+
+    report = metrics.usage_report(store, since_days=_window_days(args.value))
+    if os.getenv("SKYNET_METRICS_JSON") or (args.value or "").endswith("json"):
+        print(json.dumps(report, ensure_ascii=False, default=str))
+    else:
+        print(metrics.format_usage(report))
+    return 0
+
+
+def _cmd_retro(store: StateStore, args: argparse.Namespace) -> int:
+    from skynet.core import retrospective
+
+    report = retrospective.build_report(
+        store,
+        since_days=_window_days(args.value),
+        registry_path=Path(args.state).parent / "self-improvement-proposals.json",
+    )
+    if os.getenv("SKYNET_METRICS_JSON") or (args.value or "").endswith("json"):
+        print(json.dumps(report, ensure_ascii=False, default=str))
+    else:
+        print(retrospective.format_report(report))
+    return 0
+
+
+def _cmd_handoff(store: StateStore, args: argparse.Namespace) -> int:
+    del store
+    from skynet.core.handoff import seed
+
+    writable = StateStore(args.state)
+    try:
+        print(json.dumps(seed(writable, root=args.root), ensure_ascii=False, default=str))
+    finally:
+        writable.close()
+    return 0
+
+
+def _cmd_alerts(store: StateStore, args: argparse.Namespace) -> int:
+    del args
+    pending = store.pending_alerts(limit=50)
+    recent = store.alerts.recent(limit=50)
+    print(json.dumps({"pending": pending, "recent": recent}, ensure_ascii=False, default=str))
+    for item in pending:
+        print(json.dumps(item, ensure_ascii=False, default=str))
+    return 0
+
+
+def _cmd_logs(store: StateStore, args: argparse.Namespace) -> int:
+    return _logs_command(store, args)
+
+
+_READ_HANDLERS: dict[str, Callable[[StateStore, argparse.Namespace], int]] = {
+    "send": _cmd_send,
+    "reconcile": _cmd_reconcile,
+    "status": _cmd_status,
+    "health": _cmd_health,
+    "goals": _cmd_goals,
+    "inbox": _cmd_inbox,
+    "outbox": _cmd_outbox,
+    "deliver": _cmd_deliver,
+    "memory": _cmd_memory,
+    "metrics": _cmd_metrics,
+    "usage": _cmd_usage,
+    "retro": _cmd_retro,
+    "handoff": _cmd_handoff,
+    "alerts": _cmd_alerts,
+    "logs": _cmd_logs,
+}
+_READ_ONLY_COMMANDS = frozenset({"status", "health", "goals", "inbox", "outbox", "memory", "logs", "metrics", "usage", "retro", "alerts"})
+
+
+def _diagnostic_command(args: argparse.Namespace) -> int:
+    try:
+        store = StateStore(args.state, read_only=args.command in _READ_ONLY_COMMANDS)
+    except (OSError, sqlite3.OperationalError) as exc:
+        print(f"cannot open state database; run this diagnostic through the service account: {exc}", file=sys.stderr)
+        return 1
+    try:
+        handler = _READ_HANDLERS.get(args.command)
+        return handler(store, args) if handler is not None else 0
+    finally:
+        store.close()
+
+
+# ── run: provider, MCP sensors and the supervisor loop ───────────────────────
+
+
+def _mcp_tools(args: argparse.Namespace, settings: Any) -> tuple[dict[str, Any], list[MCPStdioClient]]:
     mcp_clients: list[MCPStdioClient] = []
     mcp_config = _mcp_config()
+    discovered: dict[str, Any] = {}
+    skipped: list[str] = []
     if mcp_config:
-        discovered, mcp_clients = start_mcp_servers(
+        discovered_raw, mcp_clients = start_mcp_servers(
             mcp_config,
             timeout_seconds=float(os.getenv("SKYNET_MCP_TIMEOUT", "180")),
             skip_failures=True,
         )
-        discovered = cast(dict[str, Tool], discovered)
-        # A sensor must never silently replace a builtin: a shadowed `bash` or
-        # `propose_self_improvement` would change what the organism is without
-        # any trace. Prefix the intruder and record it.
-        collisions = sorted(set(discovered) & set(tools))
-        for name in collisions:
-            discovered[f"mcp_{name}"] = discovered.pop(name)
-        if collisions:
-            logging.getLogger("skynet.cli").warning("MCP tools renamed to avoid shadowing builtins: %s", collisions)
-        tools.update(discovered)
+        discovered = cast(dict[str, Any], discovered_raw)
         skipped = list(getattr(mcp_clients, "skipped_servers", []) or [])
-        if collisions or skipped:
-            try:
-                startup_store = StateStore(args.state, read_only=False)
-                try:
-                    if collisions:
-                        startup_store.append_event("tool_name_collision", {"renamed": collisions})
-                    if skipped:
-                        startup_store.append_event("mcp_server_unavailable", {"servers": skipped})
-                        startup_store.raise_alert(
-                            "mcp_server_unavailable",
-                            {"servers": skipped, "message": "configured MCP sensor(s) did not start; the organism is partially blind"},
-                            severity="warning",
-                            dedup_key="mcp_server_unavailable",
-                        )
-                finally:
-                    startup_store.close()
-            except (OSError, sqlite3.OperationalError) as exc:
-                logging.getLogger("skynet.cli").warning("could not record MCP startup state: %s", exc)
-    # The tiered request sends compact stubs for the sense families the episode did not ask
-    # for; this tool is how those stay callable without guessing an argument list (see
-    # `skynet/tool_catalog.py`). Registered after the MCP merge, so a sensor of the same name
-    # would have been renamed as a collision instead of silently shadowing this one.
-    tools["describe_tool"] = DescribeTool(tools)
-    # The catalogue names tools whose schemas are not in the request; this is how one of them
-    # gets called anyway (see `skynet/tool_catalog.py` and `ReActRunner._resolve_meta_call`).
-    tools[INVOKE_TOOL_NAME] = InvokeTool()
-    # The prompt asks for a Finish Report and the model reaches for a `finish` tool to return it:
-    # 39 live calls died at "unknown tool: finish". The tool is the report's own contract, and the
-    # runner intercepts it before dispatch (see skynet/finish_tool.py).
-    tools[FINISH_TOOL_NAME] = FinishTool()
-    supervisor = Supervisor(provider, tools, config, root=args.root)
+    # Builtins, then MCP sensors (a collision is renamed mcp_<name>, never a
+    # silent shadow of a builtin), then the catalogue meta tools and finish.
+    tools, collisions = build_tools(discovered, extensions_dir=str(settings.extensions_dir) if settings.extensions_dir else None, settings=settings)
+    if collisions:
+        logging.getLogger("skynet.cli").warning("MCP tools renamed to avoid shadowing builtins: %s", collisions)
+    if mcp_config and (collisions or skipped):
+        _record_mcp_startup_state(args.state, collisions, skipped)
+    return tools, mcp_clients
+
+
+def _record_mcp_startup_state(state_path: str, collisions: list[str], skipped: list[str]) -> None:
+    try:
+        startup_store = StateStore(state_path, read_only=False)
+        try:
+            if collisions:
+                startup_store.append_event("tool_name_collision", {"renamed": collisions})
+            if skipped:
+                startup_store.append_event("mcp_server_unavailable", {"servers": skipped})
+                startup_store.raise_alert(
+                    "mcp_server_unavailable",
+                    {"servers": skipped, "message": "configured MCP sensor(s) did not start; the organism is partially blind"},
+                    severity="warning",
+                    dedup_key="mcp_server_unavailable",
+                )
+        finally:
+            startup_store.close()
+    except (OSError, sqlite3.OperationalError) as exc:
+        logging.getLogger("skynet.cli").warning("could not record MCP startup state: %s", exc)
+
+
+def _wire_supervisor(supervisor: Supervisor, provider: Any, args: argparse.Namespace) -> None:
     # A promotion must restart every unit that imports this tree: the reactor,
     # the Telegram control bot and the read-only WebUI. Restarting only the
     # reactor left the bot running stale code indefinitely.
@@ -701,43 +759,118 @@ def main() -> int:
     supervisor.reactor.set_self_improvement_restart(lambda: supervisor.restart_service(restart_units))
     supervisor.set_restart_callback(lambda: supervisor.restart_service(restart_units))
     supervisor.reactor.set_self_improvement_health(supervisor.health_check)
+    if os.getenv("SKYNET_SEMANTIC_REVIEW", "1").strip().casefold() not in {"0", "false", "no", "off"}:
+        from skynet.core.semantic_review import ProviderSemanticReviewer
 
-    # Install signal handling before startup recovery: a systemd stop during
-    # reconcile/checkpoint/runtime backup must not run with default handlers.
-    wake_cause = "startup"
-    stop_event = _stop_event()
-    supervisor.reactor.set_stop_event(stop_event)
-    in_cycle = False
-    interrupt_raised = False
-    watchdog_handling = False
+        set_reviewer = getattr(supervisor.reactor, "set_self_improvement_reviewer", None)
+        if callable(set_reviewer):
+            set_reviewer(ProviderSemanticReviewer(provider))
+
+
+def _install_run_signals(stop_event: Any) -> tuple[Any, Any, Any]:
+    """Install SIGTERM/SIGINT/SIGALRM handlers; returns mutable flag holders."""
+    flags = {"in_cycle": False, "interrupt_raised": False, "watchdog_handling": False}
 
     def request_stop(signum, frame):
-        nonlocal interrupt_raised
         del signum, frame
         stop_event.set()
-        if in_cycle and not interrupt_raised and not watchdog_handling:
+        if flags["in_cycle"] and not flags["interrupt_raised"] and not flags["watchdog_handling"]:
             # Interrupt the running cycle durably instead of waiting for the
             # whole ReAct budget; the reactor turns this into a recoverable
             # run interruption.
-            interrupt_raised = True
+            flags["interrupt_raised"] = True
             raise WatchdogTimeout()
         logging.getLogger("skynet.cli").info("shutdown requested; finishing current bounded cycle")
 
     def watchdog_alarm(signum, frame):
-        nonlocal watchdog_handling
         del signum, frame
-        if watchdog_handling:
+        if flags["watchdog_handling"]:
             # A second alarm while the first interrupt is still being handled
             # must not escape the loop and kill the process.
             logging.getLogger("skynet.cli").warning("watchdog alarm suppressed; already handling a stale run")
             return
-        watchdog_handling = True
+        flags["watchdog_handling"] = True
         raise WatchdogTimeout()
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGALRM, watchdog_alarm)
+    return request_stop, watchdog_alarm, flags
 
+
+def _run_cycle(args: argparse.Namespace, supervisor: Supervisor, wake_cause: str, stop_event: Any, flags: dict[str, bool]) -> tuple[int | None, str]:
+    """One iteration of the supervisor loop; returns (exit code or None, next wake cause)."""
+    logging.getLogger("skynet.cli").info("wake cause=%s", wake_cause)
+    health = supervisor.health_check()
+    if not args.once and not stop_event.is_set():
+        supervisor.observe_reboot()
+    checks = cast(dict[str, object], health["checks"])
+    if not health["ok"] and args.once:
+        # --once is a diagnostic: a failed health check is a
+        # nonzero exit, not an endless wait for the provider.
+        failed = sorted(name for name, ok in checks.items() if ok is False)
+        logging.getLogger("skynet.cli").error("health check failed (%s): %s", ", ".join(failed) or "unknown", health)
+        return 1, wake_cause
+    if not health["ok"] and not checks.get("provider_reachable", True):
+        logging.getLogger("skynet.cli").error("provider health failed; skipping ReAct cycle: %s", health)
+        stop_event.wait(min(args.interval, 60.0))
+        return None, "provider-retry"
+    if stop_event.is_set():
+        # SIGTERM arrived while the startup/health checks ran: the
+        # handler ran before in_cycle was set, so it only set the
+        # event. Do not begin a fresh cycle after an owner stop.
+        return 0, wake_cause
+    flags["interrupt_raised"] = False
+    flags["in_cycle"] = True
+    try:
+        status = heartbeat_wake(supervisor.reactor, wake_cause)
+    except WatchdogTimeout:
+        status = _interrupt_cycle_on_watchdog(supervisor, stop_event, flags)
+    finally:
+        flags["in_cycle"] = False
+    if status is not None:
+        cycle_status = status.value
+    else:
+        current_state = supervisor.reactor.store.state()
+        cycle_status = "busy" if current_state.active_run_id else current_state.lifecycle.value
+    logging.getLogger("skynet.cli").info("cycle status=%s", cycle_status)
+    _drain_outbox(supervisor.reactor.store, os.getenv("SKYNET_OUTBOX") or str(Path(args.state).parent / "outbox.jsonl"))
+    if args.once:
+        return 0, wake_cause
+    if stop_event.is_set():
+        return 0, wake_cause
+    delay = args.interval
+    next_wake = supervisor.reactor.store.state().next_wake_at
+    if next_wake:
+        delay = max(0.0, (datetime.fromisoformat(next_wake) - datetime.now(UTC)).total_seconds())
+    stop_event.wait(max(1.0, delay))
+    return None, "timer"
+
+
+def _interrupt_cycle_on_watchdog(supervisor: Supervisor, stop_event: Any, flags: dict[str, bool]) -> Any:
+    logging.getLogger("skynet.cli").warning("stale run watchdog interrupted the cycle")
+    try:
+        # Block SIGALRM while the interrupt is handled so a
+        # second alarm pends and is then suppressed by the
+        # handler instead of unwinding the whole loop.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            # A set stop event means SIGTERM/SIGINT, not the
+            # SIGALRM stale-run watchdog: record the clean
+            # owner stop and keep it out of the deviation mix.
+            reason = "owner_stop" if stop_event.is_set() else "watchdog_timeout"
+            return supervisor.reactor.interrupt_stale_run(reason=reason, force=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    finally:
+        flags["watchdog_handling"] = False
+
+
+def _run_supervisor_loop(args: argparse.Namespace, supervisor: Supervisor, config: Any, mcp_clients: list[MCPStdioClient]) -> int:
+    stop_event = _stop_event()
+    wake_cause = "startup"
+    supervisor.reactor.set_stop_event(stop_event)
+    _request_stop, _watchdog_alarm, flags = _install_run_signals(stop_event)
     try:
         supervisor.start()
     except RecoveryError:
@@ -754,63 +887,15 @@ def main() -> int:
         try:
             while not stop_event.is_set():
                 try:
-                    logging.getLogger("skynet.cli").info("wake cause=%s", wake_cause)
-                    health = supervisor.health_check()
-                    if not args.once and not stop_event.is_set():
-                        supervisor.observe_reboot()
-                    checks = cast(dict[str, object], health["checks"])
-                    if not health["ok"] and not checks.get("provider_reachable", True):
-                        logging.getLogger("skynet.cli").error("provider health failed; skipping ReAct cycle: %s", health)
-                        stop_event.wait(min(args.interval, 60.0))
-                        wake_cause = "provider-retry"
-                        continue
-                    interrupt_raised = False
-                    in_cycle = True
-                    try:
-                        status = heartbeat_wake(supervisor.reactor, wake_cause)
-                    except WatchdogTimeout:
-                        logging.getLogger("skynet.cli").warning("stale run watchdog interrupted the cycle")
-                        try:
-                            # Block SIGALRM while the interrupt is handled so a
-                            # second alarm pends and is then suppressed by the
-                            # handler instead of unwinding the whole loop.
-                            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-                            try:
-                                # A set stop event means SIGTERM/SIGINT, not the
-                                # SIGALRM stale-run watchdog: record the clean
-                                # owner stop and keep it out of the deviation mix.
-                                reason = "owner_stop" if stop_event.is_set() else "watchdog_timeout"
-                                status = supervisor.reactor.interrupt_stale_run(reason=reason, force=True)
-                            finally:
-                                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
-                        finally:
-                            watchdog_handling = False
-                    finally:
-                        in_cycle = False
-                    if status is not None:
-                        cycle_status = status.value
-                    else:
-                        current_state = supervisor.reactor.store.state()
-                        cycle_status = "busy" if current_state.active_run_id else current_state.lifecycle.value
-                    logging.getLogger("skynet.cli").info("cycle status=%s", cycle_status)
-                    _drain_outbox(supervisor.reactor.store, os.getenv("SKYNET_OUTBOX") or str(Path(config.state_path).parent / "outbox.jsonl"))
-                    health = supervisor.health_check()
-                    if args.once:
-                        return 0
-                    if stop_event.is_set():
-                        return 0
-                    wake_cause = "timer"
-                    delay = args.interval
-                    next_wake = supervisor.reactor.store.state().next_wake_at
-                    if next_wake:
-                        delay = max(0.0, (datetime.fromisoformat(next_wake) - datetime.now(UTC)).total_seconds())
-                    stop_event.wait(max(1.0, delay))
+                    code, wake_cause = _run_cycle(args, supervisor, wake_cause, stop_event, flags)
+                    if code is not None:
+                        return code
                 except WatchdogTimeout:
-                    in_cycle = False
-                    watchdog_handling = False
+                    flags["in_cycle"] = False
+                    flags["watchdog_handling"] = False
                     logging.getLogger("skynet.cli").warning("watchdog signal outside a cycle; continuing")
                 except Exception:
-                    in_cycle = False
+                    flags["in_cycle"] = False
                     logging.getLogger("skynet.cli").exception("cycle failed; continuing after backoff")
                     try:
                         supervisor.reactor.store.append_event("cycle_error", {"error": "see journal"})
@@ -826,6 +911,55 @@ def main() -> int:
         for mcp_client in mcp_clients:
             mcp_client.close()
     return 0
+
+
+def _run_command(args: argparse.Namespace) -> int:
+    try:
+        provider = build_provider()
+    except RuntimeError:
+        logging.getLogger("skynet.cli").exception("provider configuration failed")
+        return 1
+    try:
+        agent = AgentSpec.from_env(state_path=args.state, root=args.root, interval=args.interval)
+    except ConfigurationError as exc:
+        logging.getLogger("skynet.cli").error("invalid configuration: %s", exc)  # noqa: TRY400 - a bad env value is reported without a traceback
+        return 2
+    settings = agent.settings
+    config = settings.reactor
+    tools, mcp_clients = _mcp_tools(args, settings)
+    supervisor = Supervisor(provider, tools, config, root=args.root)
+    _wire_supervisor(supervisor, provider, args)
+    return _run_supervisor_loop(args, supervisor, config, mcp_clients)
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    timezone_name = args.timezone or DISPLAY_TIMEZONE
+    _configure_logging(timezone_name)
+    # Every CLI verb may run git (checkpoint, rollback, reconcile, clean-start), so the
+    # read-only default is installed here too, not only in the service's supervisor.start.
+    install_git_read_only_environment()
+    if args.command == "money-boost":
+        return _money_boost_command(args.value, args.root, args.state)
+    if args.command == "verbose":
+        return _verbose_command(args.value, args.state)
+    if args.command == "clean-start":
+        return _clean_start_command(args.state, args.service, args.telegram_service, args.webui_service, args.root)
+    if args.command in {"start", "stop", "reboot"}:
+        return _service_command(args)
+    if args.command in {"checkpoint", "rollback"}:
+        return _checkpoint_command(args)
+    if args.command in {"reset-short-memory", "reset-dispatcher", "forget"}:
+        return _reset_command(args)
+    if args.command == "backup":
+        return _backup_command(args)
+    if args.command == "restore":
+        return _restore_command(args)
+    if args.command == "time":
+        return _time_command(args)
+    if args.command != "run":
+        return _diagnostic_command(args)
+    return _run_command(args)
 
 
 if __name__ == "__main__":

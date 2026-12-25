@@ -1,0 +1,1 @@
+Pick one concrete, reproducible defect in your own code or harness. Run the smallest read-only check that demonstrates it, then fix it with a single propose_self_improvement call using exact old/new strings and evidence from the repository or the durable ledger. If no defect reproduces, finish with a short evidence report and name the next place to look.

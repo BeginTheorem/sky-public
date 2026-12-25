@@ -3,11 +3,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from ..models import ModelTurn
-from ..provider import Message, ToolSchema
-from .errors import ProviderError
-from .key_rotator import KeyRotator
-from .openai_compatible import OpenAICompatibleProvider
+from skynet.core.models import ModelTurn
+from skynet.providers.errors import ProviderError
+from skynet.providers.key_rotator import KeyRotator
+from skynet.providers.openai_compatible import OpenAICompatibleProvider
+from skynet.providers.provider import Message, ToolSchema
 
 MIN_PROVIDER_COOLDOWN_SECONDS = 30.0
 
@@ -43,6 +43,7 @@ class OllamaCloudProvider:
             raise ProviderError("Ollama has no configured API keys", category="configuration", provider=self.name, model=self.model)
         errors: list[str] = []
         cooldown = 0.0
+        auth_error: ProviderError | None = None
         for _ in range(max(1, self.max_attempts)):
             slot = self._rotator.next_available()
             if slot is None:
@@ -68,11 +69,18 @@ class OllamaCloudProvider:
                 self._rotator.mark_failed(slot.index, permanent=exc.category == "auth", cooldown_seconds=exc.cooldown_seconds)
                 if exc.category == "quota":
                     cooldown = max(cooldown, float(exc.cooldown_seconds or 0.0))
+                if exc.category == "auth":
+                    auth_error = exc
                 # A bad key is not retryable at the fallback level, but the
                 # rotator has already marked it permanent so other keys are
                 # still worth trying.
                 if not exc.retryable and exc.category != "auth":
                     raise
+        if auth_error is not None and all(item["permanent"] for item in self._rotator.status()):
+            # Every key is permanently bad: this is an auth fault, chain-fatal,
+            # not a retryable outage. Reporting it as unavailable made the
+            # ladder keep striking a rung that can never answer.
+            raise auth_error
         raise ProviderError(
             f"Ollama attempts exhausted: {'; '.join(errors)}",
             category="unavailable",

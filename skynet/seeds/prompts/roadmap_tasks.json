@@ -1,0 +1,30 @@
+[
+  {
+    "title": "Pin the clean-start contract with a focused CLI test",
+    "expected_fact": "One focused test in skynet/tests/test_cli.py pins the clean-start path of skynet/cli.py: state files that are supposed to be reset are removed, unrelated state files are left alone, and the test fails if the behavior regresses. Acceptance is the passing test and the command that runs it."
+  },
+  {
+    "title": "Test that the self-improvement gate reads the working tree, not HEAD",
+    "expected_fact": "A regression test in skynet/tests/test_self_improvement.py proves the gate in skynet/core/gate_runner.py inspects the proposal worktree as it exists on disk rather than a committed snapshot. Acceptance is the test and the assertion it makes about a change that is present in the worktree but not committed."
+  },
+  {
+    "title": "Map the runtime policy matrix and close one untested bypass",
+    "expected_fact": "One audited matrix of the policy rules in skynet/core/policy.py as exercised by skynet/tests/test_policy_matrix.py, with at least one concrete gap fixed or covered by a new assertion, and the result recorded in docs/operations.md. Acceptance is the failing case before the fix, the passing test after it, and the documented rule."
+  },
+  {
+    "title": "Audit session archive projection for idempotent replay",
+    "expected_fact": "One verified check that replaying the session archive projection in skynet/core/session_archive.py over skynet/core/store.py rows is idempotent: running it twice produces the same archive rows and no duplicates. Acceptance is the check, its observed output, and a focused test if a defect is found."
+  },
+  {
+    "title": "Verify provider fallback against malformed streaming output",
+    "expected_fact": "One reproduced case where a malformed or truncated stream from skynet/providers/openrouter.py is classified correctly by skynet/providers/fallback.py -- retried on a retryable class and never treated as a successful empty response. Acceptance is the case, the observed verdict, and a regression test in skynet/tests/test_providers.py if behavior changed."
+  },
+  {
+    "title": "Tighten secret redaction for one new credential shape",
+    "expected_fact": "One new credential shape is added to the redaction table in skynet/core/redaction.py and pinned by an assertion in skynet/tests/test_secrets_and_clients.py, with the raw value never surviving into logs or reports. Acceptance is the before/after redaction output and the passing test."
+  },
+  {
+    "title": "Write the owner-facing runbook for prompt edits",
+    "expected_fact": "One short runbook section in prompts/README.md explains where runtime prompts live, how skynet/core/prompts.py materializes them from packaged seeds, and how the WebUI editor in skynet/clients/webui/app.py applies an edit with a health check and rollback. Acceptance is the section and the file references it cites."
+  }
+]
