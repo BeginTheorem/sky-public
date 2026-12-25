@@ -37,7 +37,7 @@ must filter `kind='build'` or it counts other passes.
 | `skynet/providers/` | model chain and its failure handling |
 | `skynet/clients/telegram/`, `skynet/clients/webui/` | owner interfaces |
 | `skynet/seeds/` | packaged defaults for the runtime prompts and `SOUL.md`; the runtime files are created from these on first start (never committed) |
-| `skynet/tests/` | 533 tests; ruff and pyright blocking |
+| `skynet/tests/` | 534 tests; ruff and pyright blocking |
 | `config/skynet.env.example` | template for the runtime configuration |
 | `config/deploy/` | systemd unit templates |
 
@@ -96,7 +96,7 @@ the network, not the app; never expose it to the internet.
 
 - **1,631 commits** since 12 September 2026, **1,241** of them promoted through the
   gate.
-- **533 tests**, ruff and pyright blocking; the tree is clean — a new diagnostic
+- **534 tests**, ruff and pyright blocking; the tree is clean — a new diagnostic
   is a regression, not a baseline.
 - Longest unattended stretch: **about three weeks** (September 2026) — and it showed
   the main weakness: quality decayed, memory and planning drifting while the process
