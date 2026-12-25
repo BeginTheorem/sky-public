@@ -386,7 +386,9 @@ class BashTool:
                 stdout, stderr = process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 stdout, stderr = b"", b""
-            return {"ok": False, "error": f"command timed out after {timeout:g}s", "stdout": _bounded(_as_text(stdout or exc.stdout), MAX_COMMAND_OUTPUT), "stderr": _bounded(_as_text(stderr or exc.stderr), MAX_COMMAND_OUTPUT)}
+            stdout = (exc.stdout or b"") + (stdout or b"")
+            stderr = (exc.stderr or b"") + (stderr or b"")
+            return {"ok": False, "error": f"command timed out after {timeout:g}s", "stdout": _bounded(_as_text(stdout), MAX_COMMAND_OUTPUT), "stderr": _bounded(_as_text(stderr), MAX_COMMAND_OUTPUT)}
         except OSError as exc:
             return {"ok": False, "error": f"failed to execute bash: {exc}"}
 

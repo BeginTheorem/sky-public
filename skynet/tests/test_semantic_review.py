@@ -111,6 +111,26 @@ class SemanticParseTest(unittest.TestCase):
         self.assertEqual(seen, [2048, 4096, 4096])
 
 
+    def test_provider_reviewer_forwards_the_token_budget(self) -> None:
+        """The reviewer forwards DEFAULT_MAX_TOKENS (or a constructor override) to provider.complete
+        and returns the parsed JSON verdict; a 512-token budget starved reasoning models (2026-12-23)."""
+        from skynet.core.semantic_review import DEFAULT_MAX_TOKENS
+
+        seen: list[int] = []
+
+        class Fake:
+            def complete(self, messages: Any, *, max_tokens: int, tools: Any = ()) -> ModelTurn:
+                seen.append(max_tokens)
+                return ModelTurn(text='{"verdict":"approve","reason":"ok","digest":"d1"}')
+
+        ProviderSemanticReviewer(Fake())({"digest": "d1", "diff": "", "hypothesis": {}, "paths": []})  # type: ignore[arg-type]
+        self.assertEqual(seen, [DEFAULT_MAX_TOKENS])
+
+        seen.clear()
+        ProviderSemanticReviewer(Fake(), max_tokens=1024)({"digest": "d1", "diff": "", "hypothesis": {}, "paths": []})  # type: ignore[arg-type]
+        self.assertEqual(seen, [1024])
+
+
 class SemanticGateManagerTest(unittest.TestCase):
     def _repo(self, root: Path) -> None:
         git_repo(root)

@@ -1194,10 +1194,10 @@ class StateStore:
                     self.connection.rollback()
                 raise
             published = self._pending_bus_events[pending_mark:]
-            del self._pending_bus_events[pending_mark:]
             if self.event_bus is not None:
                 for kind, payload in published:
                     self.event_bus.publish(kind, payload)
+            del self._pending_bus_events[pending_mark:]
 
     def _ensure_state(self) -> None:
         self.connection.execute(
